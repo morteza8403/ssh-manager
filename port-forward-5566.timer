@@ -1,0 +1,17 @@
+[Unit]
+Description=Run port-forward-5566 every 5 minutes (DNS change detection)
+Requires=port-forward-5566.service
+
+[Timer]
+# First run 30 seconds after boot (let network stabilise).
+OnBootSec=30sec
+# Then every 5 minutes.
+OnUnitActiveSec=5min
+# Allow up to 30s drift to avoid wake storms.
+AccuracySec=30sec
+Unit=port-forward-5566.service
+# Keep the last 3 runs in journal for quick review.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
