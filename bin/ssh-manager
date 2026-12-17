@@ -1,0 +1,555 @@
+#!/bin/bash
+# =============================================================================
+# ssh-manager - centralized SSH tunnel & kernel port-forwarding manager.
+# Runs on the controller (Iran) server only. See 'ssh-manager help'.
+# =============================================================================
+set -uo pipefail
+umask 027
+export LC_ALL=C
+
+: "${SSHM_LIB:=/usr/local/lib/ssh-manager}"
+for _m in common config firewall remote reconcile ops diag menu; do
+    # shellcheck source=/dev/null
+    source "$SSHM_LIB/lib/$_m.sh" || { echo "ssh-manager: cannot load $SSHM_LIB/lib/$_m.sh" >&2; exit 1; }
+done
+unset _m
+
+usage() {
+    cat <<EOF
+SSH Manager v$SSHM_VERSION - centralized SSH tunnel manager (controller)
+
+Usage: ssh-manager                      interactive menu
+       ssh-manager COMMAND [ARGS]
+
+Service:   status | start | stop | restart | logs [-f] [-n N] | doctor [--local]
+           dashboard | resources [--remote] | reconcile [--force-dns] | version
+Config:    config show | config validate | config set KEY VALUE
+Tunnels:   tunnel list
+           tunnel add NAME --port P (--endpoint EP [--dest-port P] | --dest HOST --dest-port P)
+                      [--proto tcp|udp|both] [--listen ADDR] [--dns-interval S] [--disabled]
+           tunnel set NAME port|dest|dest-port|endpoint|listen|proto|dns-interval VALUE
+           tunnel enable|disable|delete|test NAME
+Endpoints: endpoint list
+           endpoint add NAME --host H --tunnel-port P --admin-port P --user U
+                      [--key PATH] [--fingerprint SHA256:...] [--boot-key PATH] [--mgmt-from CIDRS]
+           endpoint enroll|repin|test|configure|start|stop|restart|status|info|logs NAME
+           endpoint set-port NAME PORT      (coordinated change on both servers)
+           endpoint set NAME KEY VALUE      (tunnel-service setting, then 'configure')
+           endpoint set-host|set-admin-port|set-user NAME VALUE
+           endpoint backup|backups NAME | endpoint restore NAME ID | endpoint remove NAME [--purge]
+Backup:    backup create | backup list | backup restore ID | backup rollback
+Update:    update SOURCE_DIR|TARBALL [--sha256 HEX] | update rollback | update list
+Uninstall: uninstall [--yes] [--purge-endpoints]
+Global options: -y/--yes (assume yes), --no-color
+Exit codes: 0 ok, 2 usage, 3 permission, 4 config, 5 firewall, 7 service,
+            8 lock busy, 9 validation, 10 rolled back, 11 remote failure
+EOF
+}
+
+# --- argument helpers ---------------------------------------------------------------------
+need_val() { [[ -n "${2:-}" ]] || die "Option $1 requires a value." "$E_USAGE"; }
+
+load_all() { cfg_load || exit "$E_CONFIG"; endpoints_load || exit "$E_CONFIG"; tunnels_load || exit "$E_CONFIG"; }
+
+# --- service commands ---------------------------------------------------------------------
+cmd_start() {
+    require_root start
+    state_set global desired running
+    if [[ "$SSHM_NO_SYSTEMD" == 1 ]]; then SSHM_RECONCILE_REASON=change reconcile --force-dns; return; fi
+    sysd enable --quiet "$SSHM_MAIN_UNIT" "$SSHM_TIMER_UNIT" 2>/dev/null
+    sysd start "$SSHM_MAIN_UNIT" && sysd start "$SSHM_TIMER_UNIT" || die "Service start failed: systemctl status $SSHM_MAIN_UNIT" "$E_SERVICE"
+    unit_active "$SSHM_MAIN_UNIT" || die "Service is not active." "$E_SERVICE"
+    ok "Forwarding started."
+}
+
+cmd_stop() {
+    require_root stop
+    acquire_lock 30 || exit "$E_LOCK"
+    state_set global desired stopped
+    if [[ "$SSHM_NO_SYSTEMD" == 1 ]]; then fw_down; else sysd stop "$SSHM_MAIN_UNIT"; fw_down; fi
+    log_info "Forwarding stopped by administrator (all SSH Manager NAT rules removed)."
+    ok "Forwarding stopped. Timer stays enabled but does nothing until 'ssh-manager start'."
+}
+
+cmd_restart() {
+    require_root restart
+    state_set global desired running
+    if [[ "$SSHM_NO_SYSTEMD" == 1 ]]; then SSHM_RECONCILE_REASON=change reconcile --force-dns; return; fi
+    # Rules are re-applied in place (atomic replace), no teardown -> no interruption.
+    sysd restart "$SSHM_MAIN_UNIT" || die "Restart failed." "$E_SERVICE"
+    sysd start "$SSHM_TIMER_UNIT"
+    ok "Forwarding re-applied."
+}
+
+# Called by ssh-manager.service ExecStart / ExecStop.
+cmd_boot() {
+    [[ "$(desired_state)" == stopped ]] && { log_info "Forwarding is stopped by the administrator; not applying rules."; return 0; }
+    SSHM_RECONCILE_REASON=boot reconcile --no-probe
+}
+cmd_shutdown() { acquire_lock 30 || return 0; fw_down; }
+
+# Timer entry point: reconcile + restart the main unit if it died unexpectedly.
+cmd_reconcile() {
+    require_root reconcile
+    local rc
+    reconcile "$@"; rc=$?
+    if [[ "$SSHM_NO_SYSTEMD" != 1 && "$(desired_state)" == running && "$(cfg_get AUTO_RECOVERY)" == yes ]]; then
+        if ! unit_active "$SSHM_MAIN_UNIT"; then
+            log_warn "$SSHM_MAIN_UNIT was not active; starting it (automatic recovery)."
+            release_lock
+            systemctl reset-failed "$SSHM_MAIN_UNIT" 2>/dev/null
+            systemctl start --no-block "$SSHM_MAIN_UNIT" && state_set global last_recovery "$(now)"
+        fi
+    fi
+    return "$rc"
+}
+
+cmd_status() {
+    load_all
+    dashboard
+}
+
+cmd_logs() {
+    local follow=() n=100
+    while [[ $# -gt 0 ]]; do
+        case "$1" in -f|--follow) follow=(-f) ;; -n) need_val "$1" "${2:-}"; is_int_range "$2" 1 100000 || die "Invalid -n" "$E_USAGE"; n="$2"; shift ;; *) die "Unknown option $1" "$E_USAGE" ;; esac
+        shift
+    done
+    have journalctl || die "journalctl not available." "$E_GENERIC"
+    journalctl -t ssh-manager -u "$SSHM_MAIN_UNIT" -u "$SSHM_RECONCILE_UNIT" -n "$n" --no-pager -o short-iso "${follow[@]}"
+}
+
+cmd_config() {
+    local sub="${1:-show}"; shift || true
+    case "$sub" in
+        show)     cfg_load || exit "$E_CONFIG"; cat "$SSHM_CONF"; echo; echo "# tunnels.conf"; cat "$SSHM_TUNNELS" 2>/dev/null; echo; echo "# endpoints.conf"; cat "$SSHM_ENDPOINTS" 2>/dev/null ;;
+        validate) cfg_load && endpoints_load && tunnels_load && ok "Configuration valid." || { bad "Configuration invalid."; exit "$E_CONFIG"; } ;;
+        set)      require_root config; [[ $# -eq 2 ]] || die "Usage: config set KEY VALUE" "$E_USAGE"
+                  acquire_lock 60 || exit "$E_LOCK"; load_all; cfg_set "$1" "$2" || exit "$E_VALIDATION"
+                  commit_local config || exit
+                  [[ "$1" == HEALTH_INTERVAL ]] && write_timer_dropin
+                  ok "$1 = $2" ;;
+        *) die "Unknown config subcommand." "$E_USAGE" ;;
+    esac
+}
+
+# Timer interval follows HEALTH_INTERVAL (drop-in, owned by us).
+write_timer_dropin() {
+    [[ "$SSHM_NO_SYSTEMD" == 1 ]] && return 0
+    local iv; iv="$(cfg_get HEALTH_INTERVAL)"
+    printf '[Timer]\nOnUnitActiveSec=\nOnUnitActiveSec=%ss\n' "$iv" \
+        | write_if_changed "$SSHM_UNIT_DIR/$SSHM_TIMER_UNIT.d/interval.conf" 0644 root:root
+    systemctl daemon-reload && systemctl restart "$SSHM_TIMER_UNIT" 2>/dev/null
+}
+
+# --- tunnels ------------------------------------------------------------------------------------------
+cmd_tunnel() {
+    local sub="${1:-list}"; shift || true
+    case "$sub" in list|test) ;; *) require_root tunnel; acquire_lock 60 || exit "$E_LOCK" ;; esac
+    load_all
+    case "$sub" in
+        list) tunnels_table ;;
+        add)  require_root tunnel; tunnel_add_cli "$@" ;;
+        set)  require_root tunnel; [[ $# -eq 3 ]] || die "Usage: tunnel set NAME FIELD VALUE" "$E_USAGE"; tunnel_set "$1" "$2" "$3" ;;
+        enable|disable)
+              require_root tunnel; [[ $# -eq 1 ]] || die "Usage: tunnel $sub NAME" "$E_USAGE"
+              local i; i="$(tunnel_index "$1")" || die "No such tunnel: $1" "$E_USAGE"
+              local v=yes; [[ "$sub" == disable ]] && v=no
+              if [[ "$v" == yes ]]; then check_incoming_port "${T_LPORT[i]}" "${T_PROTO[i]}" "${T_LADDR[i]}" "${T_NAME[i]}" || exit; fi
+              T_EN[i]="$v"; commit_local "tunnel-$sub" && ok "Tunnel $1 ${sub}d." ;;
+        delete)
+              require_root tunnel; [[ $# -eq 1 ]] || die "Usage: tunnel delete NAME" "$E_USAGE"
+              local i; i="$(tunnel_index "$1")" || die "No such tunnel: $1" "$E_USAGE"
+              confirm "Delete tunnel '$1'?" n || exit 0
+              tunnel_del_index "$i"; commit_local tunnel-delete || exit
+              rm -f -- "$(state_file "t_$1")" "$SSHM_RUN/state/t_$1.state"; ok "Tunnel $1 deleted." ;;
+        test)
+              [[ $# -eq 1 ]] || die "Usage: tunnel test NAME" "$E_USAGE"
+              tunnel_test_cli "$1" ;;
+        *) die "Unknown tunnel subcommand." "$E_USAGE" ;;
+    esac
+}
+
+tunnel_add_cli() {
+    local name="${1:-}"; shift || true
+    is_route_name "$name" || die "Invalid tunnel name (a-z 0-9 _ -, max 32)." "$E_VALIDATION"
+    tunnel_index "$name" >/dev/null && die "Tunnel $name already exists." "$E_VALIDATION"
+    local port="" ep="" dest="" dport="-" proto=tcp listen="*" int="-" en=yes
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --port) need_val "$1" "${2:-}"; port="$2"; shift ;;
+            --endpoint) need_val "$1" "${2:-}"; ep="$2"; shift ;;
+            --dest) need_val "$1" "${2:-}"; dest="${2,,}"; shift ;;
+            --dest-port) need_val "$1" "${2:-}"; dport="$2"; shift ;;
+            --proto) need_val "$1" "${2:-}"; proto="$2"; shift ;;
+            --listen) need_val "$1" "${2:-}"; listen="$2"; shift ;;
+            --dns-interval) need_val "$1" "${2:-}"; int="$2"; shift ;;
+            --disabled) en=no ;;
+            *) die "Unknown option: $1" "$E_USAGE" ;;
+        esac
+        shift
+    done
+    local target
+    if [[ -n "$ep" ]]; then
+        [[ -z "$dest" ]] || die "Use either --endpoint or --dest." "$E_USAGE"
+        endpoint_index "$ep" >/dev/null || die "No such endpoint: $ep" "$E_VALIDATION"
+        target="@$ep"
+    else
+        [[ -n "$dest" ]] || die "--endpoint or --dest is required." "$E_USAGE"
+        [[ "$dport" != "-" ]] || die "--dest-port is required with --dest." "$E_USAGE"
+        target="$dest"
+    fi
+    tunnel_validate "$name" "$proto" "$listen" "$port" "$target" "$dport" "$en" "$int" || die "Invalid tunnel parameters." "$E_VALIDATION"
+    tunnel_dest_sanity "$target" || exit "$E_VALIDATION"
+    check_incoming_port "$port" "$proto" "$listen" || exit
+    T_NAME+=("$name"); T_PROTO+=("$proto"); T_LADDR+=("$listen"); T_LPORT+=("$port")
+    T_TARGET+=("$target"); T_DPORT+=("$dport"); T_EN+=("$en"); T_INT+=("$int")
+    commit_local tunnel-add || exit
+    ok "Tunnel $name added: *:$port -> $target${dport/#-/}"
+    local i; i="$(tunnel_index "$name")"
+    [[ "$en" == yes ]] && { tunnel_test_path "$i" >/dev/null && ok "End-to-end path test passed." || warnp "Destination not reachable yet (rules are installed; see 'ssh-manager doctor')."; }
+}
+
+# Reject destinations that are literally disallowed IPs.
+tunnel_dest_sanity() {
+    local t="$1"
+    [[ "$t" == @* ]] && return 0
+    if is_ipv4 "$t"; then
+        dest_ip_allowed "$t" && return 0
+        log_error "Destination $t is loopback/local/reserved, or private (set ALLOW_PRIVATE_DEST=yes to allow private)."
+        return 1
+    fi
+    local -a ips; mapfile -t ips < <(resolve_ipv4 "$t" "$(cfg_get DNS_TIMEOUT)")
+    if (( ${#ips[@]} == 0 )); then
+        log_warn "$t does not resolve right now; the tunnel will activate once it does."
+        return 0
+    fi
+    local ip; for ip in "${ips[@]}"; do dest_ip_allowed "$ip" && return 0; done
+    log_error "$t resolves only to disallowed addresses (${ips[*]})."
+    return 1
+}
+
+tunnel_set() {
+    local name="$1" field="$2" val="$3" i
+    i="$(tunnel_index "$name")" || die "No such tunnel: $name" "$E_USAGE"
+    case "$field" in
+        port)        check_incoming_port "$val" "${T_PROTO[i]}" "${T_LADDR[i]}" "$name" || exit; T_LPORT[i]="$val" ;;
+        listen)      v_listen_addr "$val" || die "Invalid listen address." "$E_VALIDATION"; T_LADDR[i]="$val"
+                     check_incoming_port "${T_LPORT[i]}" "${T_PROTO[i]}" "$val" "$name" || exit ;;
+        proto)       [[ "$val" =~ ^(tcp|udp|both)$ ]] || die "proto must be tcp|udp|both" "$E_VALIDATION"; T_PROTO[i]="$val"
+                     check_incoming_port "${T_LPORT[i]}" "$val" "${T_LADDR[i]}" "$name" || exit ;;
+        dest)        { is_ipv4 "$val" || is_domain "$val"; } || die "Invalid domain or IPv4 address." "$E_VALIDATION"
+                     tunnel_dest_sanity "${val,,}" || exit "$E_VALIDATION"
+                     if [[ "${T_TARGET[i]}" == @* ]]; then
+                         local e; e="$(endpoint_index "${T_TARGET[i]#@}")"
+                         [[ "${T_DPORT[i]}" == "-" ]] && T_DPORT[i]="${E_TPORT[e]}"
+                         warnp "Tunnel detached from endpoint ${T_TARGET[i]} (now an unmanaged destination)."
+                     fi
+                     T_TARGET[i]="${val,,}" ;;
+        endpoint)    endpoint_index "$val" >/dev/null || die "No such endpoint: $val" "$E_VALIDATION"; T_TARGET[i]="@$val"; T_DPORT[i]="-" ;;
+        dest-port)   is_port "$val" || die "Invalid port." "$E_VALIDATION"
+                     if [[ "${T_TARGET[i]}" == @* && "${T_DPORT[i]}" == "-" ]]; then
+                         note "This tunnel uses endpoint ${T_TARGET[i]}'s dedicated tunnel port; changing it is a coordinated"
+                         note "change of the endpoint (affects all its tunnels): ssh-manager endpoint set-port ${T_TARGET[i]#@} $val"
+                         confirm "Perform the coordinated endpoint port change now?" y || exit 0
+                         local e; e="$(endpoint_index "${T_TARGET[i]#@}")"
+                         change_endpoint_port "$e" "$val"; exit
+                     fi
+                     T_DPORT[i]="$val" ;;
+        dns-interval) [[ "$val" == "-" ]] || v_dns_interval "$val" || die "Interval must be 30-86400 or '-'." "$E_VALIDATION"; T_INT[i]="$val" ;;
+        *) die "Unknown field: $field" "$E_USAGE" ;;
+    esac
+    tunnel_validate "${T_NAME[i]}" "${T_PROTO[i]}" "${T_LADDR[i]}" "${T_LPORT[i]}" "${T_TARGET[i]}" "${T_DPORT[i]}" "${T_EN[i]}" "${T_INT[i]}" \
+        || die "Resulting tunnel definition is invalid." "$E_VALIDATION"
+    commit_local tunnel-edit || exit
+    ok "Tunnel $name: $field = $val"
+}
+
+tunnel_test_cli() {
+    local i; i="$(tunnel_index "$1")" || die "No such tunnel: $1" "$E_USAGE"
+    local host port ip ms r
+    read -r host port < <(tunnel_dest "$i") || die "Tunnel endpoint missing." "$E_CONFIG"
+    ip="$(state_get "t_$1" ip)"
+    echo "Tunnel $1: ${T_LADDR[i]}:${T_LPORT[i]}/${T_PROTO[i]} -> $host:$port (resolved ${ip:-none})"
+    [[ -n "$ip" ]] || { bad "No resolved destination IP."; return 1; }
+    if ms="$(tcp_probe "$ip" "$port" 5)"; then ok "Destination TCP $ip:$port reachable (${ms} ms)."
+    else bad "Destination $ip:$port not reachable from this server."; return 1; fi
+    if r="$(tunnel_test_path "$i")"; then ok "Through local NAT rule: $r"
+    else bad "Test through the NAT rule failed (rules missing? run 'ssh-manager doctor')."; return 1; fi
+}
+
+# --- endpoints ---------------------------------------------------------------------------------------
+ep_idx() { local i; i="$(endpoint_index "${1:-}")" || die "No such endpoint: ${1:-<none>}" "$E_USAGE"; echo "$i"; }
+
+cmd_endpoint() {
+    local sub="${1:-list}"; shift || true
+    case "$sub" in list|test|info|status|logs|backups) ;; *) require_root endpoint; acquire_lock 60 || exit "$E_LOCK" ;; esac
+    load_all
+    local e
+    case "$sub" in
+        list)      endpoints_table ;;
+        add)       require_root endpoint; endpoint_add_cli "$@" ;;
+        enroll)    require_root endpoint; e="$(ep_idx "${1:-}")"; shift
+                   local bk="" from=""; while [[ $# -gt 0 ]]; do case "$1" in --boot-key) bk="$2"; shift ;; --mgmt-from) from="$2"; shift ;; esac; shift; done
+                   remote_bootstrap "$e" "$bk" "$from" ;;
+        repin)     require_root endpoint; e="$(ep_idx "${1:-}")"
+                   warnp "Re-pinning replaces the trusted host key of ${E_HOST[e]}:${E_APORT[e]}. Only continue if the change is expected."
+                   pin_host_key "${E_HOST[e]}" "${E_APORT[e]}" "${2:-}" ;;
+        test)      e="$(ep_idx "${1:-}")"; endpoint_test "$e" ;;
+        info)      e="$(ep_idx "${1:-}")"; rssh "$e" info; rssh_close "$e" ;;
+        status)    e="$(ep_idx "${1:-}")"; endpoint_status "$e" ;;
+        logs)      e="$(ep_idx "${1:-}")"; rssh "$e" logs "${2:-80}"; rssh_close "$e" ;;
+        configure) require_root endpoint; e="$(ep_idx "${1:-}")"; endpoint_configure "$e" ;;
+        start|stop|restart)
+                   require_root endpoint; e="$(ep_idx "${1:-}")"
+                   if [[ "$sub" == stop ]]; then confirm "Stop the tunnel service on ${E_NAME[e]}? All its tunnels go down." n || exit 0; fi
+                   rssh "$e" "$sub" || exit "$E_REMOTE"; remote_cache_invalidate "$e"; rssh_close "$e" ;;
+        set-port)  require_root endpoint; e="$(ep_idx "${1:-}")"; [[ -n "${2:-}" ]] || die "Usage: endpoint set-port NAME PORT" "$E_USAGE"
+                   change_endpoint_port "$e" "$2" ;;
+        set)       require_root endpoint; e="$(ep_idx "${1:-}")"; [[ $# -eq 3 ]] || die "Usage: endpoint set NAME KEY VALUE" "$E_USAGE"
+                   epc_load "${E_NAME[e]}" || exit "$E_CONFIG"; epc_set "$2" "$3" || exit "$E_VALIDATION"
+                   mkdir -p -m 0750 "$SSHM_EPD"; backup_create endpoint-setting >/dev/null; epc_save "${E_NAME[e]}"
+                   ok "${E_NAME[e]}: $2 = $3 (saved). Apply with: ssh-manager endpoint configure ${E_NAME[e]}" ;;
+        set-host|set-admin-port|set-user)
+                   require_root endpoint; e="$(ep_idx "${1:-}")"; [[ $# -eq 2 ]] || die "Usage: endpoint $sub NAME VALUE" "$E_USAGE"
+                   endpoint_set_field "$e" "$sub" "$2" ;;
+        backup)    require_root endpoint; e="$(ep_idx "${1:-}")"; rssh "$e" backup; rssh_close "$e" ;;
+        backups)   e="$(ep_idx "${1:-}")"; rssh "$e" list-backups; rssh_close "$e" ;;
+        restore)   require_root endpoint; e="$(ep_idx "${1:-}")"; [[ -n "${2:-}" ]] || die "Usage: endpoint restore NAME ID" "$E_USAGE"
+                   confirm "Restore ${E_NAME[e]} to backup $2?" n || exit 0
+                   rssh "$e" restore "$2" || exit "$E_REMOTE"; remote_cache_invalidate "$e"; rssh_close "$e" ;;
+        remove)    require_root endpoint; endpoint_remove "$@" ;;
+        *) die "Unknown endpoint subcommand." "$E_USAGE" ;;
+    esac
+}
+
+endpoints_table() {
+    printf '%s%-12s %-26s %-7s %-7s %-12s %-10s%s\n' "$C_BLD" NAME HOST TUNNEL ADMIN USER TUNNELS "$C_RST"
+    local e c i
+    for ((e=0;e<${#E_NAME[@]};e++)); do
+        c=0; for ((i=0;i<${#T_NAME[@]};i++)); do [[ "${T_TARGET[i]}" == "@${E_NAME[e]}" ]] && c=$((c+1)); done
+        printf '%-12s %-26s %-7s %-7s %-12s %-10s\n' "${E_NAME[e]}" "${E_HOST[e]}" "${E_TPORT[e]}" "${E_APORT[e]}" "${E_USER[e]}" "$c"
+    done
+    (( ${#E_NAME[@]} )) || echo "  (no foreign servers configured)"
+}
+
+endpoint_add_cli() {
+    local name="${1:-}"; shift || true
+    is_route_name "$name" || die "Invalid endpoint name." "$E_VALIDATION"
+    endpoint_index "$name" >/dev/null && die "Endpoint $name already exists." "$E_VALIDATION"
+    local host="" tp="" ap="" user="" key="$SSHM_MGMT_KEY_DEFAULT" fp="" bk="" from="" noenroll=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --host) host="${2,,}"; shift ;; --tunnel-port) tp="$2"; shift ;; --admin-port) ap="$2"; shift ;;
+            --user) user="$2"; shift ;; --key) key="$2"; shift ;; --fingerprint) fp="$2"; shift ;;
+            --boot-key) bk="$2"; shift ;; --mgmt-from) from="$2"; shift ;; --no-enroll) noenroll=1 ;;
+            *) die "Unknown option: $1" "$E_USAGE" ;;
+        esac
+        shift
+    done
+    endpoint_validate "$name" "$host" "$tp" "$ap" "$user" "$key" \
+        || die "Invalid endpoint parameters (tunnel port and admin port must differ)." "$E_VALIDATION"
+    endpoint_add "$name" "$host" "$tp" "$ap" "$user" "$key" "$fp" "$bk" "$from" "$noenroll"
+}
+
+# endpoint_add NAME HOST TPORT APORT USER KEY FINGERPRINT BOOTKEY FROM NOENROLL
+endpoint_add() {
+    local name="$1" host="$2" tp="$3" ap="$4" user="$5" key="$6" fp="$7" bk="$8" from="$9" noenroll="${10:-0}"
+    acquire_lock 60 || exit "$E_LOCK"
+    if is_ipv4 "$host" && ip_is_forbidden "$host"; then die "Endpoint address $host is not allowed." "$E_VALIDATION"; fi
+    note "Control plane : $user@$host:$ap  (administrative SSH, management only)"
+    note "Data plane    : clients -> this server -> $host:$tp  (dedicated tunnel sshd)"
+    pin_host_key "$host" "$ap" "$fp" || exit
+    E_NAME+=("$name"); E_HOST+=("$host"); E_TPORT+=("$tp"); E_APORT+=("$ap"); E_USER+=("$user"); E_KEY+=("$key")
+    local e=$(( ${#E_NAME[@]} - 1 ))
+    mkdir -p -m 0750 "$SSHM_EPD"
+    [[ -f "$(epc_file "$name")" ]] || { EPC=(); epc_save "$name"; }
+    backup_create endpoint-add >/dev/null
+    endpoints_save || die "Could not save endpoints." "$E_CONFIG"
+    (( noenroll )) && { ok "Endpoint $name saved (not enrolled)."; return 0; }
+    if ! remote_bootstrap "$e" "$bk" "$from"; then
+        warnp "Endpoint saved but not enrolled. Retry: ssh-manager endpoint enroll $name"
+        return "$E_REMOTE"
+    fi
+    ok "Endpoint $name enrolled. Next: 'ssh-manager endpoint configure $name' to deploy the tunnel service."
+}
+
+endpoint_set_field() {
+    local e="$1" f="$2" v="$3"
+    case "$f" in
+        set-host)       { is_ipv4 "$v" || is_domain "$v"; } || die "Invalid host." "$E_VALIDATION"
+                        pin_host_key "${v,,}" "${E_APORT[e]}" || exit; E_HOST[e]="${v,,}" ;;
+        set-admin-port) is_port "$v" && [[ "$v" != "${E_TPORT[e]}" ]] || die "Invalid admin port." "$E_VALIDATION"
+                        pin_host_key "${E_HOST[e]}" "$v" || exit; E_APORT[e]="$v" ;;
+        set-user)       is_remote_user "$v" || die "Invalid user." "$E_VALIDATION"; E_USER[e]="$v"
+                        warnp "Re-enrol the endpoint so the management key is authorised for $v." ;;
+    esac
+    commit_local endpoint-edit && ok "Endpoint ${E_NAME[e]} updated."
+}
+
+endpoint_test() {
+    local e="$1" out
+    echo "Control plane: ${E_USER[e]}@${E_HOST[e]}:${E_APORT[e]} (management key ${E_KEY[e]})"
+    local t0 t1; t0="$(date +%s%N)"
+    if out="$(rssh "$e" version)"; then
+        t1="$(date +%s%N)"; ok "Management connection OK: $out ($(( (t1-t0)/1000000 )) ms incl. handshake)"
+    else bad "Management connection failed."; return "$E_REMOTE"; fi
+    local ip; ip="$(_endpoint_ip "$e")"
+    echo "Data plane: ${E_HOST[e]} (${ip:-unresolved}):${E_TPORT[e]}"
+    local b; b="$(ssh_banner "${ip:-${E_HOST[e]}}" "${E_TPORT[e]}" 5)"
+    if [[ "$b" == SSH-* ]]; then ok "Dedicated tunnel port answers: $b"; else bad "Dedicated tunnel port ${E_TPORT[e]} does not answer with SSH."; fi
+    rssh_close "$e"
+}
+
+endpoint_status() {
+    local e="$1" out
+    out="$(remote_status_cached "$e")" || return "$E_REMOTE"
+    printf '%s\n' "$out" | sed 's/^/  /'
+    rssh_close "$e"
+}
+
+# Deploy/refresh the dedicated tunnel service with the current settings.
+endpoint_configure() {
+    local e="$1"
+    acquire_lock 60 || exit "$E_LOCK"
+    epc_load "${E_NAME[e]}" || exit "$E_CONFIG"
+    local pc; pc="$(rssh "$e" port-check "${E_TPORT[e]}")" || exit "$E_REMOTE"
+    case "$pc" in
+        free|ours) ;;
+        admin) die "Tunnel port ${E_TPORT[e]} is the endpoint's administrative SSH port." "$E_VALIDATION" ;;
+        *) die "Tunnel port ${E_TPORT[e]} is used by another service on the endpoint." "$E_VALIDATION" ;;
+    esac
+    rssh "$e" deps >/dev/null || exit "$E_REMOTE"
+    local g; for g in $(epc_get ALLOW_GROUPS | tr ',' ' '); do
+        [[ "$(rssh "$e" ensure-group "$g")" == created ]] && note "Created empty group '$g' on ${E_NAME[e]}: add tunnel accounts with: usermod -aG $g USER"
+    done
+    remote_apply "$e" "${E_TPORT[e]}" || exit "$E_REMOTE"
+    local ip b; ip="$(_endpoint_ip "$e")"; b="$(ssh_banner "${ip:-${E_HOST[e]}}" "${E_TPORT[e]}" 6)"
+    if [[ "$b" == SSH-* ]]; then ok "Tunnel service on ${E_NAME[e]} reachable from this server on port ${E_TPORT[e]}."
+    else warnp "Service is running remotely but port ${E_TPORT[e]} is not reachable from here (provider/cloud firewall?)."; fi
+    rssh_close "$e"
+}
+
+endpoint_remove() {
+    local name="${1:-}" purge=0; [[ "${2:-}" == --purge ]] && purge=1
+    local e; e="$(ep_idx "$name")"
+    local i; for ((i=0;i<${#T_NAME[@]};i++)); do
+        [[ "${T_TARGET[i]}" == "@$name" ]] && die "Tunnel '${T_NAME[i]}' uses this endpoint; delete or re-target it first." "$E_VALIDATION"
+    done
+    confirm "Remove endpoint '$name'$( ((purge)) && echo ' and uninstall its remote components')?" n || exit 0
+    if (( purge )); then
+        rssh "$e" uninstall && ok "Remote components removed from $name." || warnp "Remote cleanup failed; run it later or remove /usr/local/sbin/sshm-remote manually."
+        rssh_close "$e"
+    fi
+    local host="${E_HOST[e]}" port="${E_APORT[e]}"
+    endpoint_del_index "$e"
+    commit_local endpoint-remove || exit
+    rm -f -- "$(epc_file "$name")"
+    local entry; [[ "$port" == 22 ]] && entry="$host" || entry="[$host]:$port"
+    ssh-keygen -R "$entry" -f "$SSHM_KNOWN_HOSTS" >/dev/null 2>&1; rm -f "$SSHM_KNOWN_HOSTS.old"
+    ok "Endpoint $name removed."
+}
+
+# --- backups / updates / uninstall ---------------------------------------------------------------
+cmd_backup() {
+    local sub="${1:-list}"; shift || true
+    cfg_load >/dev/null 2>&1
+    case "$sub" in
+        create)   require_root backup; local id; id="$(backup_create manual)" && ok "Backup created: $id" ;;
+        list)     backup_list ;;
+        restore)  require_root backup; [[ -n "${1:-}" ]] || die "Usage: backup restore ID" "$E_USAGE"
+                  [[ "$1" =~ ^[0-9]{8}-[0-9]{6}-[a-z0-9-]+$ ]] || die "Invalid backup id." "$E_VALIDATION"
+                  confirm "Restore configuration from $1?" n || exit 0
+                  backup_restore "$1" && ok "Restored $1." ;;
+        rollback) require_root backup; local last; last="$(backup_list | head -n1)"
+                  [[ -n "$last" ]] || die "No backups." "$E_GENERIC"
+                  confirm "Roll back to the most recent backup ($last)?" n || exit 0
+                  backup_restore "$last" && ok "Rolled back to $last." ;;
+        *) die "Unknown backup subcommand." "$E_USAGE" ;;
+    esac
+}
+
+cmd_update() {
+    require_root update
+    local src="${1:-}"; shift || true
+    case "$src" in
+        list)     ls -1 "$SSHM_VERSIONS_DIR" 2>/dev/null | sort -r; return ;;
+        rollback) local prev; prev="$(ls -1 "$SSHM_VERSIONS_DIR" 2>/dev/null | sort -r | head -n1)"
+                  [[ -n "$prev" ]] || die "No previous version stored." "$E_GENERIC"
+                  confirm "Roll back SSH Manager to $prev?" n || exit 0
+                  SSHM_ASSUME_YES=1 bash "$SSHM_VERSIONS_DIR/$prev/install.sh" --upgrade --no-snapshot || die "Rollback failed." "$E_GENERIC"
+                  ok "Rolled back to $prev."; return ;;
+        "")       die "Usage: ssh-manager update SOURCE_DIR|TARBALL [--sha256 HEX]" "$E_USAGE" ;;
+    esac
+    local sha=""
+    [[ "${1:-}" == --sha256 ]] && { sha="${2:-}"; [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || die "Invalid SHA-256." "$E_VALIDATION"; }
+    local dir tmp=""
+    if [[ -f "$src" ]]; then
+        [[ -n "$sha" ]] || die "A tarball update requires --sha256 (published checksum of the release)." "$E_VALIDATION"
+        echo "$sha  $src" | sha256sum -c --status || die "Checksum mismatch: refusing to install." "$E_VALIDATION"
+        tmp="$(mktemp -d)"; tar -xzf "$src" -C "$tmp" --no-same-owner || die "Cannot extract archive." "$E_GENERIC"
+        dir="$(find "$tmp" -maxdepth 2 -name install.sh -printf '%h\n' | head -n1)"
+    elif [[ -d "$src" ]]; then
+        dir="$src"
+        if [[ -f "$dir/SHA256SUMS" ]]; then (cd "$dir" && sha256sum -c --quiet SHA256SUMS) || die "SHA256SUMS verification failed." "$E_VALIDATION"
+        else warnp "No SHA256SUMS in $dir; make sure this source is trusted (e.g. a verified git tag)."; confirm "Install from $dir?" n || exit 0; fi
+    else die "Source not found: $src" "$E_USAGE"; fi
+    [[ -n "$dir" && -f "$dir/install.sh" && -f "$dir/VERSION" ]] || die "Not an SSH Manager source tree." "$E_VALIDATION"
+    local f; while IFS= read -r f; do bash -n "$f" || die "Syntax check failed: $f" "$E_VALIDATION"; done \
+        < <(find "$dir/bin" "$dir/lib" "$dir/remote" "$dir/install.sh" -type f)
+    note "Installing version $(cat "$dir/VERSION") (current $SSHM_VERSION)..."
+    SSHM_ASSUME_YES=1 bash "$dir/install.sh" --upgrade || { [[ -n "$tmp" ]] && rm -rf -- "$tmp"; die "Update failed; previous version kept (see 'update rollback')." "$E_GENERIC"; }
+    [[ -n "$tmp" ]] && rm -rf -- "$tmp"
+    ok "Updated. Endpoint helpers are upgraded by re-enrolling: ssh-manager endpoint enroll NAME"
+}
+
+cmd_uninstall() {
+    require_root uninstall
+    local a purge=0; for a in "$@"; do case "$a" in -y|--yes) SSHM_ASSUME_YES=1 ;; --purge-endpoints) purge=1 ;; esac; done
+    local args=(); (( purge )) && args+=(--purge-endpoints)
+    [[ "$SSHM_ASSUME_YES" == 1 ]] && args+=(--yes)
+    exec bash "$SSHM_LIB/uninstall.sh" "${args[@]}"
+}
+
+# --- main ---------------------------------------------------------------------------------------------
+main() {
+    local -a rest=()
+    : "${SSHM_ASSUME_YES:=0}"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -y|--yes) SSHM_ASSUME_YES=1 ;;
+            --no-color) C_RED=""; C_GRN=""; C_YEL=""; C_CYN=""; C_BLD=""; C_DIM=""; C_RST="" ;;
+            *) rest+=("$1") ;;
+        esac
+        shift
+    done
+    set -- "${rest[@]}"
+    [[ -f "$SSHM_CONF" ]] || { [[ "${1:-}" =~ ^(version|help|-h|--help)$ ]] || die "SSH Manager is not configured. Run install.sh first." "$E_CONFIG"; }
+    local cmd="${1:-menu}"; shift || true
+    case "$cmd" in version|--version|help|-h|--help) ;; *) require_root "$cmd" ;; esac
+    case "$cmd" in
+        menu)       require_root; menu_main ;;
+        status)     cmd_status ;;
+        dashboard)  load_all; dashboard ;;
+        start)      cmd_start ;;
+        stop)       cmd_stop ;;
+        restart)    cmd_restart ;;
+        boot)       require_root; cmd_boot ;;
+        shutdown)   require_root; cmd_shutdown ;;
+        reconcile)  cmd_reconcile "$@" ;;
+        logs)       cmd_logs "$@" ;;
+        doctor)     require_root doctor; doctor "$@" ;;
+        resources)  resources "$@" ;;
+        config)     cmd_config "$@" ;;
+        tunnel)     cmd_tunnel "$@" ;;
+        endpoint)   cmd_endpoint "$@" ;;
+        backup)     cmd_backup "$@" ;;
+        update)     cmd_update "$@" ;;
+        uninstall)  cmd_uninstall "$@" ;;
+        version|--version) echo "ssh-manager $SSHM_VERSION" ;;
+        help|-h|--help) usage ;;
+        *) usage >&2; exit "$E_USAGE" ;;
+    esac
+}
+
+main "$@"

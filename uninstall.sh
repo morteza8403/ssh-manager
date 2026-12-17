@@ -1,103 +1,82 @@
 #!/bin/bash
 # =============================================================================
-# uninstall.sh  –  Remove port-forward-5566 completely
+# uninstall.sh - remove SSH Manager from the controller (Iran) server.
 #
-# Removes:
-#   - systemd timer & service
-#   - iptables rules tagged "auto-forward-5566"
-#   - Legacy manual rules for port 5566 (old IP 46.225.88.100)
-#   - /root/port-forward-5566.sh
-#   - /root/port-forward-5566.log  (optional – prompts)
-#   - /root/.port-forward-5566.ip  (state file)
-#   - /etc/sysctl.d/99-port-forward-5566.conf
+#   sudo ssh-manager uninstall [--yes] [--purge-endpoints]
+#   sudo bash uninstall.sh      [--yes] [--purge-endpoints]
+#
+# Removes ONLY application-owned objects: the ssh_manager nft table / SSHM-*
+# iptables chains and their tagged jump rules, the three systemd units, the
+# sysctl drop-in, /usr/local/lib/ssh-manager, /usr/local/bin/ssh-manager,
+# /etc/ssh-manager, /var/lib/ssh-manager and /run/ssh-manager.
+# With --purge-endpoints the dedicated tunnel service and helper are also
+# removed from every enrolled foreign server (its admin sshd is untouched).
+# A final configuration archive is left in /root unless --no-archive is given.
 # =============================================================================
 set -uo pipefail
-
-COMMENT="auto-forward-5566"
-PORT="5566"
-LEGACY_IP="46.225.88.100"
-
-red()   { echo -e "\e[31m$*\e[0m"; }
-green() { echo -e "\e[32m$*\e[0m"; }
-info()  { echo -e "\e[36m[uninstall]\e[0m $*"; }
-
-[[ "$(id -u)" -eq 0 ]] || { red "Run as root."; exit 1; }
-
-# --- 1. Stop & disable systemd units ----------------------------------------
-info "Stopping and disabling systemd units..."
-systemctl stop    port-forward-5566.timer   2>/dev/null || true
-systemctl stop    port-forward-5566.service 2>/dev/null || true
-systemctl disable port-forward-5566.timer   2>/dev/null || true
-systemctl disable port-forward-5566.service 2>/dev/null || true
-
-rm -f /etc/systemd/system/port-forward-5566.service
-rm -f /etc/systemd/system/port-forward-5566.timer
-systemctl daemon-reload
-info "systemd units removed."
-
-# --- 2. Remove iptables rules tagged with our comment -----------------------
-remove_commented_chain() {
-    local chain="$1"
-    local removed=0
-    while true; do
-        local line
-        line=$(iptables -t nat -L "$chain" --line-numbers -n 2>/dev/null \
-               | grep -F "$COMMENT" | head -1 | awk '{print $1}')
-        [[ -z "$line" ]] && break
-        if iptables -t nat -D "$chain" "$line" 2>/dev/null; then
-            info "Removed $chain rule (line $line)."
-            ((removed++)) || true
-        else
-            red "Failed to remove $chain line $line."
-            break
-        fi
-    done
-    [[ $removed -eq 0 ]] && info "No '$COMMENT' rules found in $chain."
-}
-
-info "Removing managed iptables rules..."
-remove_commented_chain "PREROUTING"
-remove_commented_chain "POSTROUTING"
-
-# --- 3. Remove legacy manual rules (no comment) ------------------------------
-info "Removing legacy manual rules for $LEGACY_IP..."
-while iptables -t nat -D PREROUTING \
-      -p tcp --dport "$PORT" \
-      -j DNAT --to-destination "${LEGACY_IP}:${PORT}" 2>/dev/null; do
-    info "Removed legacy PREROUTING rule for $LEGACY_IP."
-done
-while iptables -t nat -D POSTROUTING \
-      -p tcp -d "$LEGACY_IP" --dport "$PORT" \
-      -j MASQUERADE 2>/dev/null; do
-    info "Removed legacy POSTROUTING rule for $LEGACY_IP."
+export LC_ALL=C
+: "${SSHM_LIB:=/usr/local/lib/ssh-manager}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+[[ -f "$HERE/lib/common.sh" ]] && LIBROOT="$HERE" || LIBROOT="$SSHM_LIB"
+for m in common config firewall remote; do
+    # shellcheck source=/dev/null
+    source "$LIBROOT/lib/$m.sh" || { echo "cannot load $m.sh" >&2; exit 1; }
 done
 
-# --- 4. Persist cleaned rules ------------------------------------------------
-if command -v netfilter-persistent &>/dev/null; then
-    netfilter-persistent save >/dev/null 2>&1
-    info "iptables rules persisted (legacy rules removed from saved ruleset)."
-elif [[ -f /etc/iptables/rules.v4 ]]; then
-    iptables-save > /etc/iptables/rules.v4
-    info "iptables rules saved to /etc/iptables/rules.v4."
-fi
-
-# --- 5. Remove files ---------------------------------------------------------
-rm -f /root/port-forward-5566.sh
-rm -f /root/.port-forward-5566.ip
-rm -f /etc/sysctl.d/99-port-forward-5566.conf
-sysctl -p /etc/sysctl.d/ >/dev/null 2>&1 || true
-info "Script and state file removed."
-
-# Log file – ask before deleting
-if [[ -f /root/port-forward-5566.log ]]; then
-    read -rp "Delete log file /root/port-forward-5566.log? [y/N] " yn
-    case "$yn" in
-        [yY]*) rm -f /root/port-forward-5566.log; info "Log file removed." ;;
-        *) info "Log file kept at /root/port-forward-5566.log." ;;
+PURGE=0 ARCHIVE=1
+: "${SSHM_ASSUME_YES:=0}"
+for a in "$@"; do
+    case "$a" in
+        -y|--yes) SSHM_ASSUME_YES=1 ;;
+        --purge-endpoints) PURGE=1 ;;
+        --no-archive) ARCHIVE=0 ;;
+        *) die "Unknown option: $a" "$E_USAGE" ;;
     esac
+done
+require_root
+confirm "Remove SSH Manager and all forwarding it manages from this server?" n || exit 0
+
+cfg_load >/dev/null 2>&1 || true
+endpoints_load >/dev/null 2>&1 || true
+
+if (( ARCHIVE )) && [[ -d "$SSHM_ETC" ]]; then
+    arc="/root/ssh-manager-config-$(date +%Y%m%d-%H%M%S).tar.gz"
+    tar -czf "$arc" --exclude='keys' -C / "${SSHM_ETC#/}" 2>/dev/null && chmod 0600 "$arc" && note "Configuration archived to $arc (management keys excluded)."
 fi
 
-green "======================================================"
-green " Uninstall complete. All rules and files removed."
-green " Verify with: iptables -t nat -L -n | grep $PORT"
-green "======================================================"
+if (( PURGE )); then
+    for ((e=0; e<${#E_NAME[@]}; e++)); do
+        note "Removing remote components from ${E_NAME[e]}..."
+        if rssh "$e" uninstall; then ok "${E_NAME[e]} cleaned."; else warnp "${E_NAME[e]}: remote cleanup failed; remove /usr/local/sbin/sshm-remote, /etc/sshm-endpoint and sshm-tunnel.service manually."; fi
+        rssh_close "$e"
+    done
+elif (( ${#E_NAME[@]} )); then
+    note "Foreign servers keep their dedicated tunnel service (use --purge-endpoints to remove it)."
+fi
+
+if [[ "$SSHM_NO_SYSTEMD" != 1 ]] && have systemctl; then
+    systemctl disable --now ssh-manager-reconcile.timer >/dev/null 2>&1
+    systemctl stop ssh-manager-reconcile.service >/dev/null 2>&1
+    systemctl disable --now ssh-manager.service >/dev/null 2>&1
+fi
+fw_down
+ok "Firewall objects owned by SSH Manager removed (other rules untouched)."
+
+rm -f "$SSHM_UNIT_DIR/ssh-manager.service" "$SSHM_UNIT_DIR/ssh-manager-reconcile.service" "$SSHM_UNIT_DIR/ssh-manager-reconcile.timer"
+rm -rf "$SSHM_UNIT_DIR/ssh-manager-reconcile.timer.d"
+[[ "$SSHM_NO_SYSTEMD" != 1 ]] && have systemctl && systemctl daemon-reload
+
+if [[ -f "$SSHM_SYSCTL_FILE" ]]; then
+    rm -f "$SSHM_SYSCTL_FILE"
+    if [[ "$(state_get global ip_forward_before)" == 0 ]]; then
+        if confirm "IPv4 forwarding was off before SSH Manager. Turn it off now (may affect Docker/VPNs that rely on it)?" n; then
+            sysctl -qw net.ipv4.ip_forward=0 && note "IPv4 forwarding disabled."
+        fi
+    fi
+fi
+
+rm -rf -- "${SSHM_RUN:?}" "${SSHM_VAR:?}" "${SSHM_ETC:?}"
+rm -f -- "$SSHM_BIN"
+rm -rf -- "${SSHM_LIB:?}"
+logger -t ssh-manager -p daemon.notice "SSH Manager uninstalled" 2>/dev/null || true
+ok "SSH Manager uninstalled."

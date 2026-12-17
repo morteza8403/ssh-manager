@@ -1,0 +1,575 @@
+#!/bin/bash
+# =============================================================================
+# sshm-remote - SSH Manager endpoint helper (foreign server).
+#
+# Installed at /usr/local/sbin/sshm-remote by the controller's bootstrap.
+# It is NOT a daemon: it runs only when the controller invokes it over the
+# management SSH connection, through a forced command bound to the
+# controller's dedicated key:
+#   restrict,command="[sudo -n ]/usr/local/sbin/sshm-remote \"$SSH_ORIGINAL_COMMAND\"" ssh-ed25519 ...
+#
+# Only the fixed verbs below are accepted; every argument and every setting
+# received on stdin is validated here (this script is the trust boundary).
+# It manages exclusively: the dedicated sshd instance (sshm-tunnel.service),
+# /etc/sshm-endpoint, /var/lib/sshm-endpoint and the nft table
+# "inet sshm_endpoint". The administrative sshd is never touched.
+# =============================================================================
+set -uo pipefail
+set -f                       # no globbing of received data (re-enabled locally where needed)
+umask 077
+export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+VERSION="2.0.0"
+ETC=/etc/sshm-endpoint
+VAR=/var/lib/sshm-endpoint
+CONF="$ETC/endpoint.conf"
+SSHD_CONF="$ETC/sshd_config"
+HOSTKEYS="$ETC/hostkeys"
+BACKUPS="$VAR/backups"
+UNIT=sshm-tunnel.service
+UNIT_FILE=/etc/systemd/system/$UNIT
+PIDFILE=/run/sshm-tunnel.pid
+NFT_TABLE=sshm_endpoint
+LOCK=/run/sshm-endpoint.lock
+FALLBACK_LOG=/var/log/sshm-tunnel.log
+MGMT_CONF="$ETC/mgmt.conf"
+
+out()  { printf '%s\n' "$*"; }
+fail() { printf 'error: %s\n' "$1" >&2; exit "${2:-1}"; }
+log()  { logger -t sshm-remote -p daemon.info -- "$*" 2>/dev/null || true; }
+
+[[ "$(id -u)" -eq 0 ]] || fail "sshm-remote must run as root" 3
+
+SSHD="$(command -v sshd || echo /usr/sbin/sshd)"
+has_systemd() { [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; }
+
+# --- validation (mirrors the controller) ------------------------------------------
+is_port()   { [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 )); }
+is_ipv4()   {
+    [[ "$1" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] || return 1
+    local o; for o in "${BASH_REMATCH[@]:1}"; do (( o <= 255 )) || return 1; done
+}
+is_cidr()   { if [[ "$1" == */* ]]; then is_ipv4 "${1%/*}" && [[ "${1#*/}" =~ ^([0-9]|[12][0-9]|3[0-2])$ ]]; else is_ipv4 "$1"; fi; }
+is_domain() { [[ ${#1} -le 253 && "$1" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]]; }
+is_int()    { [[ "$1" =~ ^[0-9]{1,6}$ ]] && (( $1 >= $2 && $1 <= $3 )); }
+is_yesno()  { [[ "$1" == yes || "$1" == no ]]; }
+is_names()  { local s x; [[ -z "$1" ]] && return 0; IFS=, read -r -a s <<<"$1"; for x in "${s[@]}"; do [[ "$x" =~ ^[a-z_][a-z0-9_.-]{0,31}$ && "$x" != root ]] || return 1; done; }
+is_cidrs()  { local s x; [[ -z "$1" ]] && return 0; IFS=, read -r -a s <<<"$1"; (( ${#s[@]} <= 64 )) || return 1; for x in "${s[@]}"; do is_cidr "$x" || return 1; done; }
+is_permit() {
+    local s x h p; [[ "$1" == any ]] && return 0; [[ -n "$1" ]] || return 1
+    IFS=, read -r -a s <<<"$1"; (( ${#s[@]} <= 64 )) || return 1
+    for x in "${s[@]}"; do
+        [[ "$x" == *:* ]] || return 1; h="${x%:*}"; p="${x##*:}"
+        [[ "$h" == "*" ]] || is_ipv4 "$h" || is_domain "$h" || return 1
+        [[ "$p" == "*" ]] || is_port "$p" || return 1
+    done
+}
+is_startups() { [[ "$1" =~ ^[0-9]{1,4}(:[0-9]{1,3}:[0-9]{1,5})?$ ]]; }
+is_backup_id() { [[ "$1" =~ ^[0-9]{8}-[0-9]{6}(-[0-9]{1,5})?$ ]]; }
+
+declare -A V=(
+    [PORT]=is_port [LISTEN]=is_listen [ALLOW_GROUPS]=is_names [ALLOW_USERS]=is_names
+    [PASSWORD_AUTH]=is_yesno [SESSION_MODE]=is_mode [PERMIT_OPEN]=is_permit
+    [ALLOWED_SOURCES]=is_cidrs [BLOCK_PRIVATE_EGRESS]=is_yesno [MAX_STARTUPS]=is_startups
+    [CLIENT_ALIVE_INTERVAL]=is_alive [LOGIN_GRACE]=is_grace [MAX_AUTH_TRIES]=is_tries
+    [SSH_LOG_LEVEL]=is_sshlog
+)
+is_listen() { [[ "$1" == "*" ]] || is_ipv4 "$1"; }
+is_mode()   { [[ "$1" == deny || "$1" == hold ]]; }
+is_alive()  { is_int "$1" 0 3600; }
+is_grace()  { is_int "$1" 5 600; }
+is_tries()  { is_int "$1" 1 10; }
+is_sshlog() { [[ "$1" =~ ^(QUIET|FATAL|ERROR|INFO|VERBOSE)$ ]]; }
+
+declare -A C=(
+    [LISTEN]="*" [ALLOW_GROUPS]=sshtunnel [ALLOW_USERS]="" [PASSWORD_AUTH]=no [SESSION_MODE]=deny
+    [PERMIT_OPEN]=any [ALLOWED_SOURCES]="" [BLOCK_PRIVATE_EGRESS]=yes [MAX_STARTUPS]=10:30:60
+    [CLIENT_ALIVE_INTERVAL]=30 [LOGIN_GRACE]=30 [MAX_AUTH_TRIES]=3 [SSH_LOG_LEVEL]=INFO
+)
+
+# parse_conf < input : KEY=VALUE only, every key known, every value valid.
+parse_conf() {
+    local line k v n=0
+    while IFS= read -r -n 4096 line || [[ -n "$line" ]]; do
+        n=$((n+1)); (( n <= 64 )) || fail "configuration too long" 2
+        [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+        [[ "$line" =~ ^([A-Z_]{1,32})=([A-Za-z0-9_.,:/*@-]{0,1024})$ ]] || fail "malformed configuration line $n" 2
+        k="${BASH_REMATCH[1]}"; v="${BASH_REMATCH[2]}"
+        [[ -n "${V[$k]:-}" ]] || fail "unknown setting $k" 2
+        "${V[$k]}" "$v" || fail "invalid value for $k" 2
+        C[$k]="$v"
+    done
+    [[ -n "${C[PORT]:-}" ]] || fail "PORT is required" 2
+    [[ -n "${C[ALLOW_GROUPS]}${C[ALLOW_USERS]}" ]] || fail "ALLOW_GROUPS or ALLOW_USERS must be set" 2
+}
+
+load_current() { [[ -f "$CONF" ]] && parse_conf <"$CONF"; }
+
+# --- helpers ------------------------------------------------------------------------------
+lock() { exec 9>"$LOCK"; flock -w 30 9 || fail "another sshm-remote operation is running" 8; }
+
+# Listening TCP ports with owning pids, from /proc (no extra tools needed).
+listening_ports() {
+    # /proc/net/tcp*: column 2 = local "ADDR:PORT" (hex), column 4 = state (0A = LISTEN).
+    local f l port; for f in /proc/net/tcp /proc/net/tcp6; do
+        [[ -r "$f" ]] || continue
+        while read -r _ l _ st _; do
+            [[ "$st" == 0A ]] || continue
+            port="${l##*:}"; echo $((16#$port))
+        done < <(tail -n +2 "$f")
+    done | sort -un
+}
+port_listening() { listening_ports | grep -qx "$1"; }
+
+our_pid() {
+    local p=""
+    if has_systemd; then p="$(systemctl show -p MainPID --value "$UNIT" 2>/dev/null)"; fi
+    if [[ -z "$p" || "$p" == 0 ]] && [[ -f "$PIDFILE" ]]; then p="$(tr -dc 0-9 <"$PIDFILE")"; fi
+    [[ -n "$p" && "$p" != 0 ]] && kill -0 "$p" 2>/dev/null && echo "$p"
+}
+
+# Ports bound by our sshd (matched through the socket inodes of its pid).
+our_ports() {
+    local pid; pid="$(our_pid)" || return 0
+    local -A ino=(); local fd t
+    local -a fds; set +f; fds=(/proc/"$pid"/fd/*); set -f
+    for fd in "${fds[@]}"; do
+        t="$(readlink "$fd" 2>/dev/null)" || continue
+        [[ "$t" =~ ^socket:\[([0-9]+)\]$ ]] && ino[${BASH_REMATCH[1]}]=1
+    done
+    local f l st i
+    for f in /proc/net/tcp /proc/net/tcp6; do
+        [[ -r "$f" ]] || continue
+        while read -r _ l _ st _ _ _ _ _ i _; do
+            [[ "$st" == 0A && -n "${ino[$i]:-}" ]] && echo $((16#${l##*:}))
+        done < <(tail -n +2 "$f")
+    done | sort -un
+}
+
+admin_ports() {
+    local p
+    p="$("$SSHD" -T 2>/dev/null | awk '$1=="port"{print $2}')"
+    [[ -z "$p" ]] && p=22
+    printf '%s\n' "$p" | sort -un
+}
+
+local_ipv4s() { if command -v ip >/dev/null; then ip -4 -o addr show | awk '{split($4,a,"/"); print a[1]}'; else hostname -I 2>/dev/null | tr ' ' '\n'; fi; }
+
+# --- rendering -----------------------------------------------------------------------------
+render_sshd() {   # render_sshd PORT [EXTRA_PORT]
+    local port="$1" extra="${2:-}" p
+    echo "# Generated by sshm-remote $VERSION - SSH Manager dedicated tunnel endpoint."
+    echo "# Do not edit: changes are made from the SSH Manager controller."
+    echo "Port $port"
+    [[ -n "$extra" && "$extra" != "$port" ]] && echo "Port $extra"
+    if [[ "${C[LISTEN]}" != "*" ]]; then echo "ListenAddress ${C[LISTEN]}"; fi
+    echo "HostKey $HOSTKEYS/ssh_host_ed25519_key"
+    echo "HostKey $HOSTKEYS/ssh_host_rsa_key"
+    echo "PidFile $PIDFILE"
+    cat <<EOF
+SyslogFacility AUTH
+LogLevel ${C[SSH_LOG_LEVEL]}
+# Lightweight: no PAM session stack, no per-login systemd user instances.
+UsePAM no
+PermitRootLogin no
+DenyUsers root
+StrictModes yes
+PubkeyAuthentication yes
+PasswordAuthentication ${C[PASSWORD_AUTH]}
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+HostbasedAuthentication no
+IgnoreRhosts yes
+UseDNS no
+PrintMotd no
+PrintLastLog no
+LoginGraceTime ${C[LOGIN_GRACE]}
+MaxAuthTries ${C[MAX_AUTH_TRIES]}
+MaxStartups ${C[MAX_STARTUPS]}
+ClientAliveInterval ${C[CLIENT_ALIVE_INTERVAL]}
+ClientAliveCountMax 3
+TCPKeepAlive yes
+# --- tunnelling only -----------------------------------------------------------------
+AllowTcpForwarding local
+PermitListen none
+GatewayPorts no
+AllowAgentForwarding no
+AllowStreamLocalForwarding no
+X11Forwarding no
+PermitTunnel no
+PermitTTY no
+PermitUserRC no
+PermitUserEnvironment no
+EOF
+    if [[ "${C[PERMIT_OPEN]}" == any ]]; then echo "PermitOpen any"; else echo "PermitOpen ${C[PERMIT_OPEN]//,/ }"; fi
+    if [[ "${C[SESSION_MODE]}" == deny ]]; then
+        # No shell/exec/subsystem session at all; forwarding channels still work.
+        echo "MaxSessions 0"
+        echo "ForceCommand /bin/false"
+    else
+        # One inert session per connection for clients that insist on opening
+        # one; user input is never executed, the session ends at channel EOF.
+        echo "MaxSessions 1"
+        echo "ForceCommand exec /bin/cat >/dev/null"
+    fi
+    echo "# No 'Subsystem' line: SFTP (and therefore modern scp) is unavailable."
+    [[ -n "${C[ALLOW_GROUPS]}" ]] && echo "AllowGroups ${C[ALLOW_GROUPS]//,/ }"
+    [[ -n "${C[ALLOW_USERS]}" ]] && echo "AllowUsers ${C[ALLOW_USERS]//,/ }"
+    if [[ -n "${C[ALLOWED_SOURCES]}" ]]; then
+        local neg="" s
+        IFS=, read -r -a s <<<"${C[ALLOWED_SOURCES]}"
+        for p in "${s[@]}"; do neg+="!$p,"; done
+        echo "Match Address ${neg}*"
+        echo "    DenyUsers *"
+    fi
+}
+
+render_unit() {
+    cat <<EOF
+# Generated by sshm-remote $VERSION - SSH Manager dedicated tunnel endpoint.
+[Unit]
+Description=SSH Manager dedicated SSH tunnel endpoint
+Documentation=https://github.com/morteza8403/ssh-manager
+After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# Never use RuntimeDirectory=sshd here: stopping this unit would delete
+# /run/sshd, which the administrative sshd also needs.
+ExecStartPre=/bin/mkdir -p -m 0755 /run/sshd
+ExecStartPre=$SSHD -t -f $SSHD_CONF
+ExecStart=$SSHD -D -f $SSHD_CONF
+ExecReload=$SSHD -t -f $SSHD_CONF
+ExecReload=/bin/kill -HUP \$MAINPID
+# Keep established tunnel sessions alive across restarts/reloads.
+KillMode=process
+Restart=on-failure
+RestartSec=5
+# Hardening that does not interfere with authentication of system accounts.
+NoNewPrivileges=no
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectSystem=full
+EOF
+    render_egress
+    cat <<EOF
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+# Kernel-enforced (cgroup/BPF) egress policy for tunnel sessions: forwarded
+# connections may not reach loopback, private networks or this host itself.
+render_egress() {
+    [[ "${C[BLOCK_PRIVATE_EGRESS]}" == yes ]] || return 0
+    local deny="localhost link-local multicast 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 0.0.0.0/8 fc00::/7"
+    local ip
+    for ip in $(local_ipv4s); do is_ipv4 "$ip" && deny+=" $ip"; done
+    echo "IPAddressDeny=$deny"
+    local allow="" s r
+    if [[ -n "${C[ALLOWED_SOURCES]}" ]]; then IFS=, read -r -a s <<<"${C[ALLOWED_SOURCES]}"; allow="${s[*]}"; fi
+    # Local DNS stub resolvers (e.g. 127.0.0.53) so dynamic forwarding can resolve names.
+    while read -r r; do is_ipv4 "$r" && [[ "$r" == 127.* ]] && allow+=" $r"; done \
+        < <(awk '$1=="nameserver"{print $2}' /etc/resolv.conf 2>/dev/null)
+    [[ -n "${allow// /}" ]] && echo "IPAddressAllow=${allow# }"
+    return 0
+}
+
+ensure_hostkeys() {
+    mkdir -p -m 0700 "$HOSTKEYS"
+    [[ -f "$HOSTKEYS/ssh_host_ed25519_key" ]] || ssh-keygen -q -t ed25519 -N '' -C sshm-tunnel -f "$HOSTKEYS/ssh_host_ed25519_key" </dev/null >/dev/null
+    [[ -f "$HOSTKEYS/ssh_host_rsa_key" ]] || ssh-keygen -q -t rsa -b 3072 -N '' -C sshm-tunnel -f "$HOSTKEYS/ssh_host_rsa_key" </dev/null >/dev/null
+}
+
+# Optional cheap kernel drop of non-authorised sources (sshd Match already denies them).
+apply_source_filter() {
+    command -v nft >/dev/null 2>&1 || return 0
+    local ports="$1" s
+    if [[ -z "${C[ALLOWED_SOURCES]}" ]]; then
+        nft list table inet "$NFT_TABLE" >/dev/null 2>&1 && nft delete table inet "$NFT_TABLE"
+        return 0
+    fi
+    IFS=, read -r -a s <<<"${C[ALLOWED_SOURCES]}"
+    local elems; elems="$(IFS=,; echo "${s[*]}")"
+    nft -f - <<EOF || { log "source filter not applied"; return 0; }
+add table inet $NFT_TABLE
+flush table inet $NFT_TABLE
+add chain inet $NFT_TABLE input { type filter hook input priority -5; policy accept; }
+add rule inet $NFT_TABLE input tcp dport { $ports } meta nfproto ipv4 ip saddr != { $elems } counter drop
+add rule inet $NFT_TABLE input tcp dport { $ports } meta nfproto ipv6 counter drop
+EOF
+}
+
+# --- service control ------------------------------------------------------------------------
+svc_active() { if has_systemd; then systemctl is-active --quiet "$UNIT"; else our_pid >/dev/null; fi; }
+svc_start() {
+    if has_systemd; then systemctl enable --quiet "$UNIT" 2>/dev/null; systemctl start "$UNIT"
+    else mkdir -p -m 0755 /run/sshd; "$SSHD" -f "$SSHD_CONF" -E "$FALLBACK_LOG"; fi
+}
+svc_stop() {
+    if has_systemd; then systemctl stop "$UNIT"
+    else local p; p="$(our_pid)" && kill "$p"; rm -f "$PIDFILE"; fi
+}
+svc_reload() {
+    "$SSHD" -t -f "$SSHD_CONF" || return 1
+    if has_systemd; then systemctl reload "$UNIT"; else local p; p="$(our_pid)" && kill -HUP "$p"; fi
+}
+svc_restart() { if has_systemd; then systemctl restart "$UNIT"; else svc_stop; sleep 0.5; svc_start; fi; }
+
+wait_ports() {   # wait_ports PORT... (up to ~6s)
+    local i p okc
+    for ((i=0; i<30; i++)); do
+        okc=1
+        for p in "$@"; do port_listening "$p" || okc=0; done
+        (( okc )) && return 0
+        sleep 0.2
+    done
+    return 1
+}
+
+# --- backups --------------------------------------------------------------------------------
+do_backup() {
+    [[ -f "$CONF" ]] || { echo "none"; return 0; }
+    local id d; id="$(date +%Y%m%d-%H%M%S)"
+    d="$BACKUPS/$id"; [[ -e "$d" ]] && { id="$id-$$"; d="$BACKUPS/$id"; }
+    mkdir -p -m 0700 "$d"
+    cp -p "$CONF" "$d/endpoint.conf"
+    [[ -f "$SSHD_CONF" ]] && cp -p "$SSHD_CONF" "$d/sshd_config"
+    [[ -f "$UNIT_FILE" ]] && cp -p "$UNIT_FILE" "$d/unit"
+    # retention: keep the newest 10
+    ls -1 "$BACKUPS" 2>/dev/null | sort | head -n -10 | while read -r old; do
+        is_backup_id "$old" && rm -rf -- "${BACKUPS:?}/$old"
+    done
+    echo "$id"
+}
+
+install_files() {   # install_files STAGED_SSHD STAGED_CONF STAGED_UNIT
+    install -m 0600 -o root -g root "$2" "$CONF"
+    install -m 0644 -o root -g root "$1" "$SSHD_CONF"
+    if has_systemd; then
+        if ! cmp -s "$3" "$UNIT_FILE" 2>/dev/null; then
+            install -m 0644 -o root -g root "$3" "$UNIT_FILE"
+            systemctl daemon-reload
+        fi
+    fi
+}
+
+do_restore() {   # do_restore ID
+    local d="$BACKUPS/$1"
+    [[ -d "$d" && -f "$d/endpoint.conf" ]] || fail "backup $1 not found" 2
+    C[PORT]=""; parse_conf <"$d/endpoint.conf"
+    local sshd_src="$d/sshd_config"
+    "$SSHD" -t -f "$sshd_src" >/dev/null 2>&1 || fail "backup $1 contains an invalid sshd configuration" 4
+    install -m 0600 "$d/endpoint.conf" "$CONF"
+    install -m 0644 "$sshd_src" "$SSHD_CONF"
+    if has_systemd && [[ -f "$d/unit" ]] && ! cmp -s "$d/unit" "$UNIT_FILE"; then
+        install -m 0644 "$d/unit" "$UNIT_FILE"; systemctl daemon-reload
+    fi
+    if svc_active; then svc_reload || svc_restart; else svc_start; fi
+    wait_ports "${C[PORT]}" || fail "restored service is not listening on ${C[PORT]}" 7
+    apply_source_filter "${C[PORT]}"
+    log "restored backup $1"
+    out "restored=$1 port=${C[PORT]}"
+}
+
+# --- verbs ------------------------------------------------------------------------------------
+v_apply() {   # apply [EXTRA_PORT]  (settings on stdin)
+    local extra="${1:-}"
+    [[ -z "$extra" ]] || is_port "$extra" || fail "invalid extra port" 2
+    lock
+    parse_conf
+    local port="${C[PORT]}" p ap
+    command -v "$SSHD" >/dev/null 2>&1 || [[ -x "$SSHD" ]] || fail "OpenSSH server (sshd) is not installed; run 'deps'" 5
+    for ap in $(admin_ports); do
+        [[ "$port" == "$ap" || "$extra" == "$ap" ]] && fail "port $ap is the administrative SSH port" 2
+    done
+    local mine; mine="$(our_ports)"
+    for p in $port $extra; do
+        if port_listening "$p" && ! grep -qx "$p" <<<"$mine"; then fail "port $p is already used by another service" 9; fi
+    done
+    ensure_hostkeys
+    mkdir -p -m 0755 "$ETC"; mkdir -p -m 0700 "$VAR" "$BACKUPS"
+    local stage; stage="$(mktemp -d)"; trap 'rm -rf -- "$stage"' EXIT
+    render_sshd "$port" "$extra" >"$stage/sshd_config"
+    local k; for k in PORT "${!V[@]}"; do [[ "$k" == PORT ]] && continue; printf '%s=%s\n' "$k" "${C[$k]}"; done | sort -u >"$stage/endpoint.conf"
+    printf 'PORT=%s\n' "$port" >>"$stage/endpoint.conf"
+    render_unit >"$stage/unit"
+    local terr
+    terr="$("$SSHD" -t -f "$stage/sshd_config" 2>&1)" || fail "staged sshd configuration rejected: $terr" 4
+    local bid; bid="$(do_backup)"
+    install_files "$stage/sshd_config" "$stage/endpoint.conf" "$stage/unit"
+    local okk=1
+    if svc_active; then svc_reload || okk=0; else svc_start || okk=0; fi
+    if (( okk )); then wait_ports $port $extra || okk=0; fi
+    if (( ! okk )); then
+        log "apply failed for port $port; rolling back"
+        if [[ "$bid" != none ]]; then do_restore "$bid" >/dev/null 2>&1 || true; else svc_stop >/dev/null 2>&1 || true; fi
+        fail "dedicated sshd did not come up on port(s) $port $extra; previous configuration restored (backup $bid)" 7
+    fi
+    apply_source_filter "$(echo $port $extra | tr ' ' ',')"
+    log "applied configuration: port=$port extra=${extra:-none}"
+    out "applied port=$port extra=${extra:-none} backup=$bid"
+}
+
+v_status() {
+    local state="inactive" pid ports
+    if has_systemd; then state="$(systemctl is-active "$UNIT" 2>/dev/null)"; [[ -n "$state" ]] || state=unknown
+    else our_pid >/dev/null && state=active; fi
+    pid="$(our_pid || true)"
+    ports="$(our_ports | paste -sd, -)"
+    out "helper_version=$VERSION"
+    out "configured=$([[ -f "$CONF" ]] && echo yes || echo no)"
+    out "state=$state"
+    out "pid=${pid:-0}"
+    out "listening=${ports:-none}"
+    [[ -f "$CONF" ]] && out "config_port=$(awk -F= '$1=="PORT"{print $2}' "$CONF")"
+    if has_systemd; then
+        out "enabled=$(systemctl is-enabled "$UNIT" 2>/dev/null || echo no)"
+        out "since=$(systemctl show -p ActiveEnterTimestamp --value "$UNIT" 2>/dev/null | tr ' ' '_')"
+        out "restarts=$(systemctl show -p NRestarts --value "$UNIT" 2>/dev/null)"
+    fi
+    out "sessions=$(sessions_count)"
+    out "admin_ports=$(admin_ports | paste -sd, -)"
+}
+
+sessions_count() {
+    local pid; pid="$(our_pid)" || { echo 0; return; }
+    # Each authenticated connection has a privileged monitor child of our listener.
+    local c; c="$(ps -o pid= --ppid "$pid" 2>/dev/null | wc -l)"; echo "${c// /}"
+}
+
+v_info() {
+    out "helper_version=$VERSION"
+    out "hostname=$(hostname 2>/dev/null)"
+    out "os=$(. /etc/os-release 2>/dev/null; echo "${ID:-unknown}-${VERSION_ID:-}")"
+    out "kernel=$(uname -r)"
+    out "sshd=$("$SSHD" -V 2>&1 | head -n1 | tr ' ' '_')"
+    out "systemd=$(has_systemd && echo yes || echo no)"
+    out "nft=$(command -v nft >/dev/null && echo yes || echo no)"
+    out "admin_ports=$(admin_ports | paste -sd, -)"
+}
+
+v_port_check() {
+    local p="${1:-}"; is_port "$p" || fail "invalid port" 2
+    local ap; for ap in $(admin_ports); do [[ "$p" == "$ap" ]] && { out "admin"; return 0; }; done
+    if port_listening "$p"; then
+        if our_ports | grep -qx "$p"; then out "ours"; else out "used"; fi
+    else out "free"; fi
+}
+
+v_logs() {
+    local n="${1:-50}"; is_int "$n" 1 2000 || fail "invalid line count" 2
+    if has_systemd && command -v journalctl >/dev/null; then
+        journalctl -u "$UNIT" -t sshm-remote -n "$n" --no-pager -o short-iso 2>/dev/null
+    elif [[ -f "$FALLBACK_LOG" ]]; then tail -n "$n" "$FALLBACK_LOG"
+    else out "no logs available"; fi
+}
+
+v_resources() {
+    local mt ma
+    mt="$(awk '/^MemTotal:/{print $2}' /proc/meminfo)"; ma="$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)"
+    out "uptime_s=$(cut -d. -f1 /proc/uptime)"
+    out "load=$(cut -d' ' -f1-3 /proc/loadavg | tr ' ' ,)"
+    out "cpus=$(nproc 2>/dev/null || echo 1)"
+    out "mem_total_kb=$mt"; out "mem_avail_kb=$ma"
+    local st1 st2
+    st1="$(awk '/^cpu /{print $2+$3+$4+$6+$7+$8, $5}' /proc/stat)"; sleep 0.5
+    st2="$(awk '/^cpu /{print $2+$3+$4+$6+$7+$8, $5}' /proc/stat)"
+    out "cpu_pct=$(awk -v a="$st1" -v b="$st2" 'BEGIN{split(a,x," ");split(b,y," "); bu=y[1]-x[1]; bi=y[2]-x[2]; t=bu+bi; printf "%.1f", (t>0?100*bu/t:0)}')"
+    local pid rss=0; pid="$(our_pid || true)"
+    if [[ -n "$pid" ]]; then
+        rss="$(ps -o rss= -p "$pid" --ppid "$pid" 2>/dev/null | awk '{s+=$1} END{print s+0}')"
+    fi
+    out "tunnel_rss_kb=$rss"
+    out "sessions=$(sessions_count)"
+    out "disk_root_avail_kb=$(df -Pk / | awk 'NR==2{print $4}')"
+}
+
+v_repair() {
+    lock
+    [[ -f "$CONF" ]] || fail "endpoint is not configured" 4
+    load_current
+    if svc_active && wait_ports "${C[PORT]}"; then out "healthy"; return 0; fi
+    log "repair: dedicated tunnel service not healthy; starting it"
+    if has_systemd; then systemctl reset-failed "$UNIT" 2>/dev/null || true; fi
+    if svc_active; then svc_restart; else svc_start; fi
+    wait_ports "${C[PORT]}" || fail "service did not recover" 7
+    apply_source_filter "${C[PORT]}"
+    out "repaired"
+}
+
+v_uninstall() {
+    lock
+    if has_systemd; then
+        systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
+        rm -f "$UNIT_FILE"; systemctl daemon-reload
+    else svc_stop >/dev/null 2>&1 || true; fi
+    command -v nft >/dev/null && nft delete table inet "$NFT_TABLE" >/dev/null 2>&1
+    local muser=""
+    [[ -f "$MGMT_CONF" ]] && muser="$(awk -F= '$1=="MGMT_USER"{print $2}' "$MGMT_CONF")"
+    rm -rf -- "$ETC" "$VAR" "$FALLBACK_LOG"
+    rm -f /etc/sudoers.d/ssh-manager
+    if [[ -n "$muser" ]] && [[ "$muser" =~ ^[a-z_][a-z0-9_.-]{0,31}$ ]]; then
+        local home ak; home="$(getent passwd "$muser" | cut -d: -f6)"; ak="$home/.ssh/authorized_keys"
+        if [[ -f "$ak" ]]; then
+            local tmp; tmp="$(mktemp "$ak.XXXXXX")"
+            grep -v 'ssh-manager-mgmt' "$ak" >"$tmp" || true
+            chown --reference="$ak" "$tmp"; chmod --reference="$ak" "$tmp"; mv -f "$tmp" "$ak"
+        fi
+    fi
+    log "endpoint components removed"
+    out "uninstalled"
+    rm -f -- "$0" /usr/local/sbin/sshm-remote
+}
+
+v_deps() {
+    lock
+    if command -v sshd >/dev/null 2>&1 || [[ -x /usr/sbin/sshd ]]; then out "sshd=present"; return 0; fi
+    command -v apt-get >/dev/null || fail "apt-get not available; install openssh-server manually" 5
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends openssh-server >/dev/null 2>&1 \
+        || fail "openssh-server installation failed" 5
+    out "sshd=installed"
+}
+
+v_ensure_group() {
+    local g="${1:-}"; [[ "$g" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || fail "invalid group name" 2
+    if getent group "$g" >/dev/null; then out "exists"; else groupadd --system "$g" && { log "created group $g"; out "created"; }; fi
+}
+
+v_list_backups() { ls -1 "$BACKUPS" 2>/dev/null | while read -r b; do is_backup_id "$b" && echo "$b"; done | sort -r; }
+
+usage() { out "verbs: version info status port-check PORT apply [EXTRA_PORT] start stop restart reload logs [N] backup list-backups restore ID rollback repair resources deps ensure-group NAME uninstall"; }
+
+# --- dispatch ---------------------------------------------------------------------------------
+# The forced command passes SSH_ORIGINAL_COMMAND as ONE argument; split it on
+# whitespace only (globbing is disabled; nothing is ever evaluated).
+if [[ $# -eq 1 ]]; then read -r -a ARGS <<<"$1"; else ARGS=("$@"); fi
+(( ${#ARGS[@]} <= 4 )) || fail "too many arguments" 2
+for a in "${ARGS[@]}"; do [[ "$a" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || fail "invalid argument" 2; done
+verb="${ARGS[0]:-}"
+case "$verb" in
+    version)      out "sshm-remote $VERSION" ;;
+    info)         v_info ;;
+    status)       v_status ;;
+    port-check)   v_port_check "${ARGS[1]:-}" ;;
+    apply)        v_apply "${ARGS[1]:-}" ;;
+    start)        lock; [[ -f "$CONF" ]] || fail "not configured" 4; load_current; svc_start && wait_ports "${C[PORT]}" && out started || fail "start failed" 7 ;;
+    stop)         lock; svc_stop; out stopped ;;
+    restart)      lock; [[ -f "$CONF" ]] || fail "not configured" 4; load_current; svc_restart && wait_ports "${C[PORT]}" && out restarted || fail "restart failed" 7 ;;
+    reload)       lock; svc_reload && out reloaded || fail "reload failed" 7 ;;
+    logs)         v_logs "${ARGS[1]:-50}" ;;
+    backup)       lock; do_backup ;;
+    list-backups) v_list_backups ;;
+    restore)      lock; is_backup_id "${ARGS[1]:-}" || fail "invalid backup id" 2; do_restore "${ARGS[1]}" ;;
+    rollback)     lock; b="$(v_list_backups | head -n1)"; [[ -n "$b" ]] || fail "no backup available" 2; do_restore "$b" ;;
+    repair)       v_repair ;;
+    resources)    v_resources ;;
+    deps)         v_deps ;;
+    ensure-group) v_ensure_group "${ARGS[1]:-}" ;;
+    uninstall)    v_uninstall ;;
+    ""|help)      usage ;;
+    *)            fail "unknown verb" 2 ;;
+esac

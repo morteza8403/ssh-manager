@@ -1,187 +1,212 @@
-# port-forward-5566
+# SSH Manager v2.0
 
-TCP port-forward از سرور ایران (`1.v2qwe.ir`) به سرور خارج (`3.v2qwe.ir`) روی پورت **5566** با استفاده از `iptables NAT`.
+Centralized, ultra-lightweight SSH tunnel and kernel port-forwarding manager for
+Ubuntu / Debian.
+
+* **One controller.** Everything is installed and managed on the **Iran server**
+  with one command: `ssh-manager`.
+* **Thin foreign endpoints.** A foreign server only runs a dedicated, tunnelling-only
+  OpenSSH instance (`sshm-tunnel.service`) plus a small helper script that runs
+  **only when the controller calls it**. There is no agent, daemon or panel on it.
+* **Kernel forwarding.** Client traffic is forwarded with nftables (or iptables) NAT.
+  There is no userspace proxy, and it measured as fast as plain routing (see
+  [benchmarks](docs/BENCHMARKS.md)).
+* **No resident processes.** A systemd timer runs a short reconcile (~0.1 s, ~7 MiB)
+  every 60 s. Nothing else runs between those checks.
+
+```
+ SSH clients ──► Iran :5566 ──(kernel DNAT)──► foreign :8443  dedicated tunnel sshd   (data plane)
+ ssh-manager ──► foreign :22  admin sshd ──► sshm-remote helper (forced command)       (control plane, on demand)
+```
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design and
+[docs/SECURITY.md](docs/SECURITY.md) for the security model.
+
+This is **not** an account manager, VPN subscription service or control panel.
+Linux accounts on the foreign server stay under the administrator's control.
+SSH Manager only decides **which existing group or users** may use the tunnel port.
 
 ---
 
-## ساختار فایل‌ها
+## Requirements
 
-| فایل در ریپو | مسیر نصب روی سرور |
+| | Controller (Iran) | Foreign endpoint |
+|---|---|---|
+| OS | Ubuntu 20.04+ / Debian 11+ | Ubuntu 20.04+ / Debian 11+ (systemd) |
+| Packages | bash ≥ 4.4, openssh-client, nftables **or** iptables, iproute2 | openssh-server (already present), sudo if not root |
+| Access | root | an admin account you can already SSH into |
+
+The installer only installs packages that are missing, and asks before it does.
+
+## Installation (Iran server only)
+
+```bash
+git clone -b ssh-manager-v2 https://github.com/morteza8403/ssh-manager.git
+```
+
+```bash
+cd ssh-manager && sudo bash install.sh
+```
+
+The installer asks for:
+
+1. **Iran incoming tunnel port**: where SSH clients connect, for example `5566`.
+2. **Foreign server domain or IPv4.**
+3. **Foreign dedicated tunnel port**: a *new* sshd instance, for example `8443`.
+4. **Foreign administrative SSH port**: your *existing* sshd, for example `22`. It is
+   used only for management.
+5. **Remote administrator username**: `root`, or a sudo-capable user.
+6. **Authentication for the one-time enrolment**: a password typed at the normal
+   OpenSSH prompt (never stored), or an existing private key.
+7. **DNS monitoring interval** (default 300 s).
+
+Then it:
+
+1. Shows the foreign server's host-key fingerprints and asks you to confirm them. It
+   pins them in `/etc/ssh-manager/known_hosts`.
+2. Generates a dedicated management key and authorizes it on the foreign server
+   **only** for the helper (forced command + `restrict`).
+3. Deploys and starts the dedicated tunnel sshd.
+4. Verifies that its port is reachable.
+5. Installs the NAT rules, tests the full path and enables the systemd units.
+
+Non-interactive install:
+
+```bash
+sudo bash install.sh --yes --port 5566 --endpoint-host example.com --tunnel-port 8443 --admin-port 22 --user root --boot-key /root/.ssh/id_ed25519 --fingerprint SHA256:xxxxxxxx
+```
+
+Plain forwarding, with no managed remote server:
+
+```bash
+sudo bash install.sh --yes --port 5566 --dest example.com --dest-port 8443
+```
+
+The installer is idempotent. Running it again keeps your configuration.
+`--reconfigure` starts over (after a backup), and `--upgrade` replaces only the code.
+
+### Letting users tunnel
+
+On the foreign server, add the existing accounts that may tunnel to the allowed group.
+The default group is `sshtunnel`; it is created empty if it is missing:
+
+```bash
+sudo usermod -aG sshtunnel alice
+```
+
+Clients connect to the **Iran** server, for example `ssh -N -D 1080 -p 5566 alice@IRAN_IP`,
+with their own key on the foreign server. Password login on the tunnel port is off by
+default; enable it with `ssh-manager endpoint set NAME PASSWORD_AUTH yes`. Allowed
+groups and users can be changed in the same way (`ALLOW_GROUPS`, `ALLOW_USERS`).
+
+## Usage
+
+Run `sudo ssh-manager` for the interactive menu:
+
+```
+ 1) System Dashboard        6) Security Settings      11) Application Settings
+ 2) Tunnel Management       7) Network Diagnostics    12) Update Manager
+ 3) Foreign Server Mgmt     8) Resource Monitoring    13) Uninstall
+ 4) Service Management      9) Automatic Recovery      0) Exit
+ 5) DNS Management         10) Backup and Restore
+```
+
+Each item has a submenu for the full set of operations. For example, Tunnel Management
+has add, edit, delete, change incoming port, destination port and destination host,
+enable/disable, test and list. Foreign Server Management has add, edit, remove, test
+connection, configure service, change tunnel port, start/stop/restart, status, logs,
+backup and restore. Every remote action runs over SSH from the Iran server.
+
+### Non-interactive commands (automation)
+
+```bash
+ssh-manager status | start | stop | restart | logs [-f] | doctor | config | version
+ssh-manager tunnel add web --port 6080 --dest example.org --dest-port 443
+ssh-manager tunnel add t2  --port 5567 --endpoint foreign2
+ssh-manager tunnel set web port 6081            # also: dest, dest-port, listen, proto, dns-interval
+ssh-manager tunnel enable|disable|delete|test web
+ssh-manager endpoint add foreign2 --host f2.example.com --tunnel-port 9022 --admin-port 22 --user admin
+ssh-manager endpoint configure foreign2         # deploy/refresh the dedicated tunnel sshd
+ssh-manager endpoint set-port foreign1 9443     # coordinated change on BOTH servers
+ssh-manager endpoint set foreign1 PERMIT_OPEN "*:443,*:80"
+ssh-manager endpoint status|logs|backup|backups|restore|start|stop|restart foreign1
+ssh-manager backup create|list|restore ID|rollback
+ssh-manager update /path/to/release-dir | ssh-manager update release.tgz --sha256 HEX | ssh-manager update rollback
+```
+
+Exit codes: `0` ok, `2` usage, `3` permission, `4` config, `5` firewall, `7` service,
+`8` lock busy, `9` validation, `10` rolled back, `11` remote failure.
+
+### Changing the foreign tunnel port (coordinated operation)
+
+`ssh-manager endpoint set-port foreign1 9443` runs these steps:
+
+1. Verifies the management connection.
+2. Checks that the port is free on the foreign server.
+3. Backs up the configuration on both servers.
+4. Makes the foreign sshd listen on **both** the old and the new port (reload; existing
+   sessions stay up).
+5. Verifies the new port from Iran.
+6. Switches the NAT rules.
+7. Tests the full path through NAT.
+8. Removes the old port.
+
+If any step fails, both servers are rolled back automatically.
+
+## Files
+
+| Path | Purpose |
 |---|---|
-| `port-forward-5566.sh` | `/root/port-forward-5566.sh` |
-| `port-forward-5566.service` | `/etc/systemd/system/port-forward-5566.service` |
-| `port-forward-5566.timer` | `/etc/systemd/system/port-forward-5566.timer` |
-| *(auto-created by script)* | `/etc/sysctl.d/99-port-forward-5566.conf` |
-| *(auto-created by script)* | `/root/.port-forward-5566.ip` (state) |
-| *(optional)* | `/root/port-forward-5566.log` |
+| `/usr/local/bin/ssh-manager` | CLI (symlink) |
+| `/usr/local/lib/ssh-manager/` | code: `bin/`, `lib/*.sh`, `remote/` (helper and bootstrap), units |
+| `/etc/ssh-manager/` | `ssh-manager.conf`, `tunnels.conf`, `endpoints.conf`, `endpoints.d/`, `known_hosts`, `keys/` (0700) |
+| `/var/lib/ssh-manager/` | `state/` (last resolved IPs, timestamps), `backups/`, `versions/` |
+| `/run/ssh-manager/` | lock, volatile health state (tmpfs: routine checks never write to disk) |
+| `/etc/systemd/system/ssh-manager{,-reconcile}.service`, `ssh-manager-reconcile.timer` | units |
+| **Foreign:** `/usr/local/sbin/sshm-remote`, `/etc/sshm-endpoint/`, `/var/lib/sshm-endpoint/backups/`, `sshm-tunnel.service` | endpoint |
+
+## Migration from port-forward-5566 (v1)
+
+`install.sh` detects the old setup: `/root/port-forward-5566.sh`, its units, and rules
+tagged `auto-forward-5566`. It reads the old domain and port without executing the
+script, and creates an equivalent tunnel `legacy-PORT`. It removes the old rules,
+units and files **only after** the new rules are verified. Backups go to
+`/var/lib/ssh-manager/backups/legacy-*`.
+
+## Uninstall
+
+```bash
+sudo ssh-manager uninstall
+```
+
+To also remove the tunnel service and helper from every foreign server:
+
+```bash
+sudo ssh-manager uninstall --purge-endpoints
+```
+
+Uninstall removes only objects SSH Manager owns. Unrelated firewall rules, the admin
+sshd and user accounts are never touched. A configuration archive (without keys) is
+left in `/root`.
+
+## Testing
+
+```bash
+sudo bash tests/run-all.sh
+```
+
+This runs syntax checks, ShellCheck, the 209-check end-to-end suite and the systemd
+unit checks in isolated network namespaces. `sudo bash tests/bench.sh` runs the
+benchmarks. See [docs/TESTING.md](docs/TESTING.md) for coverage and limitations.
 
 ---
 
-## نصب و فعال‌سازی
+## راهنمای سریع (فارسی)
 
-```bash
-# ۱. کلون یا کپی فایل‌ها روی سرور ایران
-git clone https://github.com/morteza8403/ssh-manager.git /tmp/ssh-manager
-cd /tmp/ssh-manager
-
-# ۲. اجرای اسکریپت نصب
-sudo bash install.sh
-```
-
-یا نصب دستی:
-
-```bash
-# کپی اسکریپت اصلی
-sudo cp port-forward-5566.sh /root/port-forward-5566.sh
-sudo chmod 700 /root/port-forward-5566.sh
-
-# کپی فایل‌های systemd
-sudo cp port-forward-5566.service /etc/systemd/system/
-sudo cp port-forward-5566.timer   /etc/systemd/system/
-
-# فعال‌سازی
-sudo systemctl daemon-reload
-sudo systemctl enable port-forward-5566.timer
-sudo systemctl start  port-forward-5566.timer
-
-# اجرای فوری (بدون انتظار برای timer)
-sudo systemctl start port-forward-5566.service
-```
-
----
-
-## چک کردن وضعیت
-
-```bash
-# وضعیت timer
-systemctl status port-forward-5566.timer
-
-# وضعیت آخرین اجرا
-systemctl status port-forward-5566.service
-
-# زمان اجرای بعدی
-systemctl list-timers port-forward-5566.timer
-```
-
----
-
-## بررسی قوانین iptables
-
-```bash
-# نمایش همه قوانین nat با شماره خط
-iptables -t nat -L -n --line-numbers -v
-
-# فقط قوانین مربوط به پورت 5566
-iptables -t nat -L -n --line-numbers | grep 5566
-
-# فقط قوانین مدیریت‌شده توسط این اسکریپت
-iptables -t nat -L -n --line-numbers | grep auto-forward-5566
-
-# نمایش در قالب save (مفید برای ویرایش یا backup)
-iptables-save -t nat | grep 5566
-```
-
----
-
-## مشاهده لاگ‌ها (debug)
-
-```bash
-# لاگ‌های جاری
-journalctl -u port-forward-5566.service
-
-# لاگ‌های live (follow)
-journalctl -u port-forward-5566.service -f
-
-# آخرین ۵۰ خط
-journalctl -u port-forward-5566.service -n 50
-
-# لاگ‌های فایل مستقیم
-tail -f /root/port-forward-5566.log
-
-# وضعیت IP فعلی (state)
-cat /root/.port-forward-5566.ip
-
-# تست DNS resolve
-dig +short 3.v2qwe.ir A
-```
-
----
-
-## اجرای دستی برای تست
-
-```bash
-# اجرا با خروجی در ترمینال
-sudo bash /root/port-forward-5566.sh
-
-# یا از طریق systemd
-sudo systemctl start port-forward-5566.service && \
-  journalctl -u port-forward-5566.service -n 20
-```
-
----
-
-## حذف کامل (Uninstall)
-
-```bash
-# روش ۱: اسکریپت uninstall (توصیه‌شده)
-sudo bash uninstall.sh
-
-# روش ۲: دستی
-sudo systemctl stop    port-forward-5566.timer
-sudo systemctl stop    port-forward-5566.service
-sudo systemctl disable port-forward-5566.timer
-sudo systemctl disable port-forward-5566.service
-sudo rm -f /etc/systemd/system/port-forward-5566.service
-sudo rm -f /etc/systemd/system/port-forward-5566.timer
-sudo systemctl daemon-reload
-
-# حذف قوانین iptables با comment اختصاصی
-# (با حلقه تا همه پاک شوند)
-while iptables -t nat -D PREROUTING \
-  $(iptables -t nat -L PREROUTING --line-numbers -n | grep auto-forward-5566 | head -1 | awk '{print $1}') 2>/dev/null; do :; done
-
-while iptables -t nat -D POSTROUTING \
-  $(iptables -t nat -L POSTROUTING --line-numbers -n | grep auto-forward-5566 | head -1 | awk '{print $1}') 2>/dev/null; do :; done
-
-# حذف قوانین قدیمی بدون comment
-iptables -t nat -D PREROUTING  -p tcp --dport 5566 -j DNAT --to-destination 46.225.88.100:5566 2>/dev/null || true
-iptables -t nat -D POSTROUTING -p tcp -d 46.225.88.100 --dport 5566 -j MASQUERADE 2>/dev/null || true
-
-# ذخیره قوانین پاک‌شده
-sudo netfilter-persistent save
-
-# حذف فایل‌ها
-sudo rm -f /root/port-forward-5566.sh
-sudo rm -f /root/.port-forward-5566.ip
-sudo rm -f /root/port-forward-5566.log
-sudo rm -f /etc/sysctl.d/99-port-forward-5566.conf
-
-# تایید حذف
-iptables -t nat -L -n | grep 5566
-```
-
----
-
-## نکته UDP (اختیاری)
-
-پیاده‌سازی UDP برای پورت 5566 نیاز به تغییرات زیر دارد:
-
-```bash
-# PREROUTING UDP
-iptables -t nat -A PREROUTING \
-    -p udp --dport 5566 \
-    -m comment --comment "auto-forward-5566-udp" \
-    -j DNAT --to-destination RESOLVED_IP:5566
-
-# POSTROUTING UDP
-iptables -t nat -A POSTROUTING \
-    -p udp -d RESOLVED_IP --dport 5566 \
-    -m comment --comment "auto-forward-5566-udp" \
-    -j MASQUERADE
-```
-
-ملاحظات UDP:
-- برای پروتکل‌هایی مثل WireGuard، QUIC، یا DNS ضروری است.
-- iptables NAT برای UDP به‌خوبی کار می‌کند اما connection tracking کمتری دارد.
-- اگر نیاز به UDP دارید، comment را جداگانه (`auto-forward-5566-udp`) بگذارید تا مدیریت مستقل باشد.
-- اضافه کردن UDP به اسکریپت: کافی است `-p tcp` را در هر ۴ جای `add_rules()` با `-p udp` تکرار کنید.
+* همه‌چیز **فقط روی سرور ایران** نصب می‌شود: `sudo bash install.sh`. سپس با دستور `ssh-manager` مدیریت کنید.
+* سرور خارج فقط یک sshd اختصاصی تونل (پورت جدا، مثلاً 8443) و یک اسکریپت کمکی دارد که فقط هنگام فراخوانی از سرور ایران اجرا می‌شود. ورود دستی به سرور خارج لازم نیست.
+* **پورت مدیریتی SSH خارج** (مثلاً 22) فقط برای مدیریت است. **پورت تونل** (مثلاً 8443) ترافیک کاربران را حمل می‌کند. این دو هرگز یکی نیستند.
+* رمز عبور مدیر فقط یک بار در اعلان خود OpenSSH وارد می‌شود و هرگز ذخیره نمی‌شود. پس از آن یک کلید مدیریتی محدود (فقط اجرای اسکریپت کمکی) استفاده می‌شود.
+* کاربرانی که مجاز به تونل هستند را روی سرور خارج به گروه `sshtunnel` اضافه کنید: `sudo usermod -aG sshtunnel USER`
+* تغییر پورت تونل خارج: `ssh-manager endpoint set-port foreign1 9443`. این تغییر روی هر دو سرور هماهنگ انجام می‌شود و در صورت خطا به‌طور خودکار برمی‌گردد.
+* عیب‌یابی: `sudo ssh-manager doctor` · لاگ‌ها: `sudo ssh-manager logs -f`

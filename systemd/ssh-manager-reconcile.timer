@@ -1,0 +1,13 @@
+# Interval follows HEALTH_INTERVAL via the drop-in written by ssh-manager
+# (/etc/systemd/system/ssh-manager-reconcile.timer.d/interval.conf).
+[Unit]
+Description=SSH Manager periodic reconcile
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=60s
+AccuracySec=10s
+Unit=ssh-manager-reconcile.service
+
+[Install]
+WantedBy=timers.target
