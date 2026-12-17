@@ -1,0 +1,6 @@
+# Libraries are sourced together by bin/ssh-manager; variables defined in one
+# file are used in others (SC2034). A && B || C is used only where C is a
+# harmless fallback (SC2015). Single quotes in bash -c snippets are intended (SC2016).
+shell=bash
+external-sources=true
+disable=SC2034,SC2015,SC2016,SC2012,SC2174,SC1090,SC1091

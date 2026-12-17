@@ -1,0 +1,23 @@
+# SSH Manager - applies kernel NAT forwarding at boot (oneshot, no daemon).
+[Unit]
+Description=SSH Manager kernel port forwarding
+Documentation=https://github.com/morteza8403/ssh-manager
+After=network-pre.target nftables.service netfilter-persistent.service ufw.service firewalld.service docker.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Rules are applied from the last known destination IPs, so forwarding is
+# restored immediately after a reboot even if DNS is not yet available.
+ExecStart=/usr/local/bin/ssh-manager boot
+ExecStop=/usr/local/bin/ssh-manager shutdown
+TimeoutStartSec=120
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectSystem=full
+ReadWritePaths=/etc/ssh-manager /etc/sysctl.d
+
+[Install]
+WantedBy=multi-user.target

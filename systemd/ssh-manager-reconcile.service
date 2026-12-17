@@ -1,0 +1,18 @@
+# SSH Manager - periodic DNS monitoring, rule integrity check and self-healing.
+# Short-lived: exits after each run (started by ssh-manager-reconcile.timer).
+[Unit]
+Description=SSH Manager reconcile (DNS monitoring, health checks, self-healing)
+Documentation=https://github.com/morteza8403/ssh-manager
+After=network-online.target ssh-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ssh-manager reconcile
+TimeoutStartSec=300
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectSystem=full
+ReadWritePaths=/etc/ssh-manager /etc/sysctl.d

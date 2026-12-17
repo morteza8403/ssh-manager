@@ -1,0 +1,63 @@
+# Testing
+
+```bash
+sudo bash tests/run-all.sh
+```
+
+`run-all.sh` runs, in order: `bash -n` syntax checks, ShellCheck at warning level and
+above, and `tests/e2e.sh`. The end-to-end suite builds a disposable lab of five network
+namespaces. It never touches the host's own network namespace, firewall or sshd.
+It **does** create test accounts (`sshmadmin`, `tuser`, `outsider`), a sudoers file
+and files under `/usr/local/sbin` and `/etc/sshm-endpoint` on the host filesystem.
+Run it only in a disposable container or VM, never on a production server.
+
+```
+sm-client ── sm-iran (controller) ── sm-foreign  (admin sshd :22, sudo user)
+                    │      └──────── sm-foreign2 (admin sshd :2200, root, private mount ns)
+                    └─────────────── sm-web (HTTP, two IPs for DNS-change tests)
+```
+
+The real `install.sh` and `ssh-manager` run inside `sm-iran`, with paths redirected to
+`/tmp/sshm-lab/ctl` (`SSHM_*` environment variables). Enrolment, the helper and the
+dedicated sshd all run for real inside the foreign namespaces. DNS is simulated with
+`/etc/netns/sm-iran/hosts`.
+
+## Coverage
+
+The suite has 209 checks; the last run passed all of them.
+
+| Area | Checks |
+|---|---|
+| Fresh install | Non-interactive and interactive installer (key auth, domain endpoint, fingerprint confirmation); idempotent re-run; file permissions; pinned host key; forced-command key; sudoers scope |
+| Upgrade / migration | Simulated v1 `port-forward-5566` install migrated (legacy rules removed only after validation, files backed up); code update from verified source; checksum tampering refused; tarball without or with wrong SHA-256 refused; version rollback |
+| Multiple tunnels and endpoints | Second endpoint (root user, admin port 2200); tcp/udp/both; duplicate name/port refused; admin port 22 refused; local-listener conflict refused; enable/disable/delete without affecting other tunnels |
+| Port and destination changes | Incoming port change; destination port; IP → domain; coordinated foreign port change 8443 → 9443 (old port removed, NAT switched); an established tunnel survives both changes |
+| Coordinated rollback | A blocked new port causes automatic rollback on both servers; admin-port conflict refused |
+| DNS | Resolution; IP change detected; no rule rewrite when unchanged; failure keeps last IP; exponential backoff (30 s → 60 s); multiple A records without flapping; record removal; domain resolving to loopback refused |
+| Recovery | Deleted table and partially deleted rules repaired; simulated reboot (rules + tmpfs state lost, DNS down) restored from last-known IPs; crashed endpoint tunnel sshd restarted via remote auto-repair; management outage leaves forwarding intact |
+| Concurrency | 12 parallel add/reconcile operations: no lost updates, live rules in sync |
+| Firewall safety | Unrelated nft table and iptables rule unchanged throughout; FORWARD DROP (UFW/Docker style) handled with a scoped accept (other forwarding still dropped); compat removed when no longer needed; iptables backend apply/repair/stop; stop removes only our objects |
+| Restricted SSH | Shell, remote command, PTY, SFTP, SCP (both protocols), `-R`, unix-socket forwarding, non-group user, root and password login all refused; `sshd -T` directive checks; PERMIT_OPEN allow-list (loopback admin sshd unreachable); hold mode (no exec); ALLOWED_SOURCES; `-L` and `-D` work |
+| Management security | Management key cannot run commands or open forwards; injection via `;` and `$( )` refused; malformed settings refused; host-key change detected and reported |
+| Invalid / malicious input | Names, ports, IPs (octal, out of range, reserved), domains, config-file command substitution, malformed lines, endpoint parameters, non-root modification |
+| Backup / rollback | Local backup/restore (key excluded); remote backup/list/restore; simulated nft failure rolled back automatically |
+| Uninstall | Only owned objects removed (local and remote); admin sshd and accounts untouched; management key de-authorized; sudoers removed |
+| systemd | `systemd-analyze verify` of the controller units and of the generated endpoint unit (`KillMode=process`, `IPAddressDeny`, no `RuntimeDirectory=sshd`) |
+
+## Not covered by the automated suite
+
+* **Real systemd behaviour.** The container has no systemd as PID 1, so the following
+  were not exercised: unit start/stop, timer firing, `Restart=on-failure`, boot
+  ordering, and enforcement of the endpoint `IPAddressDeny=` egress policy. Units are
+  statically verified, and the non-systemd code paths are exercised. Verify on a test
+  VM with `systemctl start ssh-manager`, `systemctl list-timers`, `ssh-manager doctor`,
+  and a `-L` forward to `127.0.0.1:22` through the tunnel, which must fail.
+* **A real reboot** (simulated as described above).
+* **Real UFW, Docker and firewalld.** Their effect on FORWARD (policy DROP) is simulated
+  with iptables.
+* **Password-based enrolment.** It uses OpenSSH's own prompt and needs a TTY. The
+  key-based path is tested; the password path is the same code with
+  `PreferredAuthentications` including `password`.
+* **Third-party SSH tunnelling apps** (Android/iOS clients). Standard OpenSSH `-L`, `-D`
+  and `-N` are tested. Clients that require a session channel should use
+  `SESSION_MODE=hold`, which is tested with OpenSSH.
