@@ -79,8 +79,17 @@ per login. With `UsePAM no`, sshd checks account locking and expiry from `/etc/s
   * The incoming port can never be one of this server's admin sshd ports, which are
     detected with `sshd -T` and by listening sockets.
   * A port with a local listener is refused, because DNAT would hijack its traffic.
-  * The foreign tunnel port must differ from the foreign admin port; this is checked on
-    both sides.
+  * The foreign tunnel port(s) must differ from the foreign admin port(s); this is
+    checked on both sides. A managed destination port is applied to the foreign server
+    only after its own checks pass, and the change is committed only after both servers
+    are verified end to end.
+  * A change that would make the foreign tunnel port unreachable from the controller,
+    for example `ALLOWED_SOURCES` excluding the controller, fails verification and is
+    rolled back on both servers.
+* **Foreign firewall openings** are added only when the host firewall would block the
+  dedicated port. They live in SSH Manager's own chain, which keeps earlier admin rules
+  ahead of it. With firewalld, only ports SSH Manager opened are ever removed. The admin
+  sshd, its port and every unrelated rule stay untouched.
 * **Firewall ownership** is described in [ARCHITECTURE.md](ARCHITECTURE.md). SSH Manager
   never flushes or resets anything it does not own, and never changes policies. Rules
   from other software on the same port are reported before you continue.

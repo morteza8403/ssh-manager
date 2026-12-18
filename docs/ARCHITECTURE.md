@@ -96,12 +96,33 @@ endpoint, configuration is applied with `SIGHUP`: sshd re-executes its listener 
 existing session processes continue. The test suite checks that a long-lived tunnel
 keeps working across an incoming-port change and a coordinated foreign-port change.
 
+## Managed destination ports
+
+The dedicated sshd of an endpoint listens on the set
+`{endpoint tunnel port} ∪ {explicit dest_port of each managed tunnel targeting it}`.
+`coordinated_commit` (lib/ops.sh) compares that set with the saved configuration.
+Unchanged sets are committed locally (`commit_local`). Changed or forced endpoints go
+through `_coord_txn`:
+
+```
+connect (mgmt) ─ port checks ─ backups (both) ─ remote apply old∪new ─ verify from Iran
+   └─ abort, nothing changed        │  (sshd -t, firewall, reload)       │
+                                    └──────── rollback BOTH ◄─────────────┤
+NAT apply here ─ path tests ─ remote apply new (close old) ─ commit ──────┘ (on failure)
+```
+
+The current remote port set comes from the helper's `status` (`config_ports`), not from
+the controller's files, so staging is correct even after drift or a restore. The last
+applied set is recorded as `e_<name>.state ports=…`. A first deployment is rolled back
+with the helper verb `deconfigure`; later ones with `restore <backup>`.
+
 ## Firewall ownership
 
 | Backend | Owned objects | Never touched |
 |---|---|---|
 | nftables (preferred) | table `ip ssh_manager` (chains prerouting, output, postrouting, forward; named counters `r_*`) | every other table (UFW, Docker, firewalld, VPNs …) |
 | iptables (fallback) | chains `SSHM-PRE`, `SSHM-OUT`, `SSHM-POST` (nat), `SSHM-FWD` (filter) + one jump rule each, tagged `ssh-manager` | built-in chain policies, all other rules |
+| Endpoint (foreign) | filter chain `SSHM-EP-IN` + one jump tagged `sshm-endpoint`, only when INPUT would drop; or firewalld runtime ports it opened (recorded); nft table `inet sshm_endpoint` (ALLOWED_SOURCES) | every other rule, table, chain policy and zone |
 
 * `postrouting` MASQUERADEs only connections that one of our rules DNAT-ed:
   `ct status dnat` and `ct original proto-dst <incoming port>` and the destination.

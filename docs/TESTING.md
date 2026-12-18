@@ -24,7 +24,7 @@ dedicated sshd all run for real inside the foreign namespaces. DNS is simulated 
 
 ## Coverage
 
-The suite has 209 checks; the last run passed all of them.
+The last run passed all checks (see the summary line printed by the suite).
 
 | Area | Checks |
 |---|---|
@@ -33,6 +33,8 @@ The suite has 209 checks; the last run passed all of them.
 | Multiple tunnels and endpoints | Second endpoint (root user, admin port 2200); tcp/udp/both; duplicate name/port refused; admin port 22 refused; local-listener conflict refused; enable/disable/delete without affecting other tunnels |
 | Port and destination changes | Incoming port change; destination port; IP → domain; coordinated foreign port change 8443 → 9443 (old port removed, NAT switched); an established tunnel survives both changes |
 | Coordinated rollback | A blocked new port causes automatic rollback on both servers; admin-port conflict refused |
+| Managed destination ports | New managed tunnel with its own foreign port (remote sshd configured automatically); unshared change (old port closed, NAT switched); shared port: affected tunnels listed, no change without confirmation, `--only-this` split, confirmed shared change; primary port via `tunnel set`; port used by another foreign service refused (nothing changed); admin port refused; management connection failure aborts with exit 11 and nothing changed; removal-only change while unreachable, later re-sync; path-verification failure and local NAT failure roll back both servers; restore of a backup reconfigures the foreign server; unmanaged destination remains NAT-only; installer uses the 9-step workflow |
+| Endpoint firewall | Restrictive INPUT (policy DROP + admin ban rule): opening added in `SSHM-EP-IN` after the ban; port change updates it; exactly one jump; simulated `iptables-restore` failure rolls back both servers; opening re-created on service restart; removed when the firewall becomes permissive; admin sshd untouched |
 | DNS | Resolution; IP change detected; no rule rewrite when unchanged; failure keeps last IP; exponential backoff (30 s → 60 s); multiple A records without flapping; record removal; domain resolving to loopback refused |
 | Recovery | Deleted table and partially deleted rules repaired; simulated reboot (rules + tmpfs state lost, DNS down) restored from last-known IPs; crashed endpoint tunnel sshd restarted via remote auto-repair; management outage leaves forwarding intact |
 | Concurrency | 12 parallel add/reconcile operations: no lost updates, live rules in sync |
@@ -54,7 +56,9 @@ The suite has 209 checks; the last run passed all of them.
   and a `-L` forward to `127.0.0.1:22` through the tunnel, which must fail.
 * **A real reboot** (simulated as described above).
 * **Real UFW, Docker and firewalld.** Their effect on FORWARD (policy DROP) is simulated
-  with iptables.
+  with iptables. On the endpoint, a restrictive INPUT chain is tested with plain
+  iptables; the firewalld path (`firewall-cmd --add-port`) and the `ExecStartPre` re-creation
+  after a reboot need a real host.
 * **Password-based enrolment.** It uses OpenSSH's own prompt and needs a TTY. The
   key-based path is tested; the password path is the same code with
   `PreferredAuthentications` including `password`.

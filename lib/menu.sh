@@ -46,7 +46,8 @@ _pick_tunnel() {   # _pick_tunnel VAR
 _pick_endpoint() {
     endpoints_load >/dev/null 2>&1
     (( ${#E_NAME[@]} )) || { echo "No foreign servers configured."; return 1; }
-    local i; for ((i=0;i<${#E_NAME[@]};i++)); do printf '  %2d) %s (%s, tunnel %s, admin %s)\n' $((i+1)) "${E_NAME[i]}" "${E_HOST[i]}" "${E_TPORT[i]}" "${E_APORT[i]}"; done
+    tunnels_load >/dev/null 2>&1
+    local i; for ((i=0;i<${#E_NAME[@]};i++)); do printf '  %2d) %s (%s, tunnel port(s) %s, admin %s)\n' $((i+1)) "${E_NAME[i]}" "${E_HOST[i]}" "$(ep_ports "$i" | tr ' ' ',')" "${E_APORT[i]}"; done
     local n; read -r -p "Foreign server number: " n
     [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= ${#E_NAME[@]} )) || { echo "Invalid choice."; return 1; }
     printf -v "$1" '%s' "${E_NAME[n-1]}"
@@ -96,7 +97,8 @@ menu_tunnels() {
                ask v "New value" "" v_any; _run cmd_tunnel set "$t" "$f" "$v" ;;
             4) _hdr "Delete tunnel"; _pick_tunnel t && _run cmd_tunnel delete "$t" ;;
             5) _hdr "Change incoming port"; _pick_tunnel t || { pause; continue; }; ask v "New incoming port" "" is_port; _run cmd_tunnel set "$t" port "$v" ;;
-            6) _hdr "Change destination port"; _pick_tunnel t || { pause; continue; }; ask v "New destination port" "" is_port; _run cmd_tunnel set "$t" dest-port "$v" ;;
+            6) _hdr "Change destination port"; _pick_tunnel t || { pause; continue; }
+               _show_dest_port "$t"; ask v "New destination port" "" is_port; _run cmd_tunnel set "$t" dest-port "$v" ;;
             7) _hdr "Change destination"; _pick_tunnel t || { pause; continue; }; ask v "New destination domain or IPv4" "" v_host; _run cmd_tunnel set "$t" dest "$v" ;;
             8) _hdr "Enable / disable"; _pick_tunnel t || { pause; continue; }
                local i; i="$(tunnel_index "$t")"
@@ -104,6 +106,21 @@ menu_tunnels() {
             9) _hdr "Test tunnel"; _pick_tunnel t && _run cmd_tunnel test "$t" ;;
         esac
     done
+}
+
+# Explain what a destination port change will touch before asking for the port.
+_show_dest_port() {
+    ( load_all; local i e cur; i="$(tunnel_index "$1")" || exit 0
+      if [[ "${T_TARGET[i]}" == @* ]]; then
+          e="$(endpoint_index "${T_TARGET[i]#@}")" || exit 0
+          cur="${T_DPORT[i]}"; [[ "$cur" == "-" ]] && cur="${E_TPORT[e]}"
+          echo "  Managed tunnel: destination is foreign server '${E_NAME[e]}', dedicated port $cur."
+          echo "  Tunnels using that port: $(ep_port_users "$e" "$cur")"
+          echo "  The foreign server is reconfigured automatically (checked, backed up, verified,"
+          echo "  rolled back on both servers if anything fails). Admin SSH is never touched."
+      else
+          echo "  Unmanaged destination ${T_TARGET[i]}:${T_DPORT[i]}: only this server's NAT rule changes."
+      fi )
 }
 
 menu_tunnel_add() {
@@ -121,7 +138,9 @@ menu_tunnel_add() {
     if [[ "$mode" == 1 ]]; then
         _pick_endpoint ep || return 1
         local e; e="$(endpoint_index "$ep")"
-        ask dport "Destination port ('-' = the server's tunnel port ${E_TPORT[e]})" "-" v_port_or_dash
+        echo "  Foreign destination port: the dedicated tunnel sshd on '$ep' is configured to listen on it"
+        echo "  automatically (coordinated change on both servers). Current port(s): $(ep_ports "$e" | tr ' ' ',')"
+        ask dport "Foreign destination port ('-' = the server's tunnel port ${E_TPORT[e]})" "-" v_port_or_dash
         local -a extra=(); [[ "$dport" != "-" ]] && extra=(--dest-port "$dport")
         cmd_tunnel add "$name" --port "$port" --endpoint "$ep" --proto "$proto" --listen "$listen" "${extra[@]}"
     else
@@ -189,8 +208,8 @@ menu_endpoint_add() {
     ask auth "Choice" 1 v_any
     [[ "$auth" == 2 ]] && ask bk "Path to your private key" "$HOME/.ssh/id_ed25519" is_key_path
     local -a extra=(); [[ -n "$bk" ]] && extra=(--boot-key "$bk")
-    cmd_endpoint add "$name" --host "$host" --tunnel-port "$tp" --admin-port "$ap" --user "$user" "${extra[@]}" || return
-    confirm "Deploy the dedicated tunnel service on $name now?" y && cmd_endpoint configure "$name"
+    # Enrolment is followed by the coordinated deployment of the tunnel service.
+    cmd_endpoint add "$name" --host "$host" --tunnel-port "$tp" --admin-port "$ap" --user "$user" "${extra[@]}"
 }
 
 menu_service() {

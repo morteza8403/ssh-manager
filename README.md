@@ -124,9 +124,12 @@ ssh-manager status | start | stop | restart | logs [-f] | doctor | config | vers
 ssh-manager tunnel add web --port 6080 --dest example.org --dest-port 443
 ssh-manager tunnel add t2  --port 5567 --endpoint foreign2
 ssh-manager tunnel set web port 6081            # also: dest, dest-port, listen, proto, dns-interval
+ssh-manager tunnel add t3  --port 5568 --endpoint foreign1 --dest-port 9600   # foreign sshd is configured too
+ssh-manager tunnel set t3 dest-port 9601        # managed tunnel: coordinated change on BOTH servers
+ssh-manager tunnel set t3 dest-port 9602 --only-this   # leave a shared port, move only this tunnel
 ssh-manager tunnel enable|disable|delete|test web
-ssh-manager endpoint add foreign2 --host f2.example.com --tunnel-port 9022 --admin-port 22 --user admin
-ssh-manager endpoint configure foreign2         # deploy/refresh the dedicated tunnel sshd
+ssh-manager endpoint add foreign2 --host f2.example.com --tunnel-port 9022 --admin-port 22 --user admin   # enrol + deploy
+ssh-manager endpoint configure foreign2         # re-deploy / re-sync the dedicated tunnel sshd (coordinated)
 ssh-manager endpoint set-port foreign1 9443     # coordinated change on BOTH servers
 ssh-manager endpoint set foreign1 PERMIT_OPEN "*:443,*:80"
 ssh-manager endpoint status|logs|backup|backups|restore|start|stop|restart foreign1
@@ -137,21 +140,50 @@ ssh-manager update /path/to/release-dir | ssh-manager update release.tgz --sha25
 Exit codes: `0` ok, `2` usage, `3` permission, `4` config, `5` firewall, `7` service,
 `8` lock busy, `9` validation, `10` rolled back, `11` remote failure.
 
-### Changing the foreign tunnel port (coordinated operation)
+### Managed destination ports (coordinated operation)
 
-`ssh-manager endpoint set-port foreign1 9443` runs these steps:
+For a tunnel that targets a managed foreign server, the destination port is a port of
+that server's dedicated tunnel sshd. Defining or changing it is **never** a NAT-only
+change on the Iran server: SSH Manager configures the foreign server in the same
+operation. The dedicated sshd listens on the server's tunnel port plus every explicit
+destination port of its tunnels (up to 15).
 
-1. Verifies the management connection.
-2. Checks that the port is free on the foreign server.
-3. Backs up the configuration on both servers.
-4. Makes the foreign sshd listen on **both** the old and the new port (reload; existing
-   sessions stay up).
-5. Verifies the new port from Iran.
-6. Switches the NAT rules.
-7. Tests the full path through NAT.
-8. Removes the old port.
+Every command and menu entry that changes this port set uses the same transaction:
+`tunnel add`, `tunnel set … dest-port|endpoint|dest`, `tunnel delete`,
+`endpoint set-port`, `endpoint add` (deploys after enrolment), `endpoint configure`,
+`backup restore`, and the installer's first tunnel. The steps are:
 
-If any step fails, both servers are rolled back automatically.
+1. Connect over the management channel: the existing admin SSH port and the dedicated key.
+2. Check that each new port is free on the foreign server and is not an admin SSH port.
+3. Back up the configuration on both servers.
+4. Configure the dedicated sshd on the old **and** new ports. The foreign server
+   validates with `sshd -t`, opens its own firewall rules, reloads (existing sessions stay
+   up) and waits until it is listening.
+5. Verify from Iran that each port is reachable.
+6. Update the kernel NAT rules on Iran.
+7. Test the complete path(s) through the NAT rule.
+8. Close the ports that are no longer used.
+9. Commit.
+
+If any step fails, both servers are rolled back automatically. A failure in steps 1–2
+changes nothing at all.
+
+When the current foreign port is **shared** by several tunnels, the affected tunnels
+are listed and you choose: change the shared port for all of them, or move only this
+tunnel to its own port (`--only-this`). Without a confirmation nothing changes; `--yes`
+confirms the shared change.
+
+* **Unmanaged destinations** (`--dest HOST`) still change only the NAT rule on Iran.
+* **Removing a port** (deleting a tunnel, for example) still works while the foreign
+  server is unreachable. The obsolete port is closed later by `ssh-manager endpoint configure NAME`.
+* **Foreign firewall:** the helper opens the dedicated port(s) only when the host
+  firewall would block them. It uses its own iptables chain `SSHM-EP-IN` with one tagged
+  jump placed before the first catch-all DROP/REJECT, so earlier admin rules such as bans
+  keep priority. With firewalld it opens runtime ports and removes only the ones it
+  opened itself. An nftables-only drop policy in another table is reported, not changed.
+  Set `endpoint set NAME FIREWALL no` to disable this.
+* The foreign server's administrative sshd is never changed or restarted, and no
+  persistent connection or agent is used.
 
 ## Files
 
@@ -195,7 +227,7 @@ left in `/root`.
 sudo bash tests/run-all.sh
 ```
 
-This runs syntax checks, ShellCheck, the 209-check end-to-end suite and the systemd
+This runs syntax checks, ShellCheck, the end-to-end suite and the systemd
 unit checks in isolated network namespaces. `sudo bash tests/bench.sh` runs the
 benchmarks. See [docs/TESTING.md](docs/TESTING.md) for coverage and limitations.
 
@@ -209,4 +241,5 @@ benchmarks. See [docs/TESTING.md](docs/TESTING.md) for coverage and limitations.
 * رمز عبور مدیر فقط یک بار در اعلان خود OpenSSH وارد می‌شود و هرگز ذخیره نمی‌شود. پس از آن یک کلید مدیریتی محدود (فقط اجرای اسکریپت کمکی) استفاده می‌شود.
 * کاربرانی که مجاز به تونل هستند را روی سرور خارج به گروه `sshtunnel` اضافه کنید: `sudo usermod -aG sshtunnel USER`
 * تغییر پورت تونل خارج: `ssh-manager endpoint set-port foreign1 9443`. این تغییر روی هر دو سرور هماهنگ انجام می‌شود و در صورت خطا به‌طور خودکار برمی‌گردد.
+* تغییر پورت مقصد یک تونل مدیریت‌شده (`ssh-manager tunnel set NAME dest-port PORT` یا منوی Tunnel Management) فقط قانون NAT را عوض نمی‌کند: sshd اختصاصی و فایروال سرور خارج هم به‌طور خودکار تنظیم، بررسی و در صورت خطا روی هر دو سرور برگردانده می‌شوند. اگر چند تونل از یک پورت استفاده کنند، فهرست آن‌ها نمایش داده می‌شود و تأیید گرفته می‌شود.
 * عیب‌یابی: `sudo ssh-manager doctor` · لاگ‌ها: `sudo ssh-manager logs -f`

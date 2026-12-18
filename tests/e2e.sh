@@ -63,6 +63,7 @@ EOF
     if I SSHM_ASSUME_YES=1 bash "$REPO/install.sh" --yes --no-deps --port 5566 --endpoint-host 10.10.2.2 --tunnel-port 8443 \
         --admin-port 22 --user sshmadmin --boot-key "$LAB/admin_key" --fingerprint "$fp" --allow-private-dest >"$LAB/install.log" 2>&1
     then pass "fresh non-interactive install (enrolment, remote deploy, tunnel)"; else fail "fresh install"; cat "$LAB/install.log"; fi
+    check "install used the coordinated workflow (all 9 steps)" bash -c "grep -q '\[2/9\] Checking port' $LAB/install.log && grep -q '\[9/9\] Committing' $LAB/install.log"
     check "ssh-manager command available" test -x "$LAB/ctl/bin/ssh-manager"
     check "config files are not world-readable" bash -c "[[ \$(stat -c %a $LAB/ctl/etc/ssh-manager.conf) == 640 ]]"
     check "management private key is 0600" bash -c "[[ \$(stat -c %a $LAB/ctl/etc/keys/mgmt_ed25519) == 600 ]]"
@@ -136,7 +137,11 @@ T_restrictions() {
     check "hold mode: forwarding works" fwd_ok 5566 10.10.4.2 80
     SM endpoint set foreign1 SESSION_MODE deny >/dev/null && SM endpoint configure foreign1 >/dev/null 2>&1
     # Source restriction to authorised Iran addresses.
-    SM endpoint set foreign1 ALLOWED_SOURCES 10.10.3.1 >/dev/null && SM endpoint configure foreign1 >/dev/null 2>&1
+    SM endpoint set foreign1 ALLOWED_SOURCES 10.10.3.1 >/dev/null
+    checknot "ALLOWED_SOURCES that would lock out this controller is refused (coordinated verify)" SM endpoint configure foreign1
+    check "refused source restriction rolled back remotely (forwarding intact)" fwd_ok 5566 10.10.4.2 80
+    # The filter itself (applied directly by the helper, bypassing the controller's verification).
+    ip netns exec sm-foreign bash -c "printf 'PORT=8443\nALLOW_GROUPS=sshtunnel\nALLOWED_SOURCES=10.10.3.1\n' | /usr/local/sbin/sshm-remote apply" >/dev/null 2>&1
     checknot "ALLOWED_SOURCES blocks other source addresses" fwd_ok 5566 10.10.4.2 80
     SM endpoint set foreign1 ALLOWED_SOURCES 10.10.2.1 >/dev/null && SM endpoint configure foreign1 >/dev/null 2>&1
     check "ALLOWED_SOURCES permits the Iran server" fwd_ok 5566 10.10.4.2 80
@@ -228,6 +233,158 @@ EOF
     check "forwarding still works after rollback" fwd_ok 5577 10.10.4.2 80
     ip netns exec sm-iran nft delete table inet test_block
     check "remote port conflict detected (admin port)" bash -c "! $(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") endpoint set-port foreign1 22"
+}
+
+# --- managed destination ports: coordinated remote configuration ---------------------------------
+fl()  { ip netns exec "${2:-sm-foreign}" bash -c "exec 3<>/dev/tcp/127.0.0.1/$1" 2>/dev/null; }      # foreign listens?
+nat_to() { ip netns exec sm-iran nft list chain ip ssh_manager prerouting | grep -q "$1"; }
+SMQ() { SM "$@" >>"$LAB/dport.log" 2>&1; }
+SMYQ() { SMY "$@" >>"$LAB/dport.log" 2>&1; }
+
+T_dest_ports() {
+    : >"$LAB/dport.log"
+    # New managed tunnel with its own foreign port: the foreign sshd is configured automatically.
+    check "add managed tunnel with explicit foreign port 9600" SMQ tunnel add m2 --port 5590 --endpoint foreign1 --dest-port 9600
+    check "foreign1 now listens on 9600 (and still on 9443)" bash -c "$(declare -f fl); fl 9600 && fl 9443"
+    check "NAT targets 10.10.2.2:9600" nat_to '10.10.2.2:9600'
+    check "SSH tunnel through the new foreign port" fwd_ok 5590 10.10.4.2 80
+    check "endpoint list shows both ports" bash -c "$(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") endpoint list | grep -q '9443,9600'"
+    # Unshared destination port change: remote + NAT in one transaction, old port closed.
+    check "change m2 destination port 9600 -> 9601 (coordinated)" SMQ tunnel set m2 dest-port 9601
+    check "foreign listens on 9601, not 9600" bash -c "$(declare -f fl); fl 9601 && ! fl 9600"
+    check "NAT switched to 9601" nat_to '10.10.2.2:9601'
+    check "tunnel works on 9601" fwd_ok 5590 10.10.4.2 80
+    # Shared port handling.
+    check "second tunnel m3 shares foreign port 9601" SMQ tunnel add m3 --port 5591 --endpoint foreign1 --dest-port 9601
+    check "shared-port notice shown" grep -q 'shared with: m2' "$LAB/dport.log"
+    local before; before="$(cat "$LAB/ctl/etc/tunnels.conf")"
+    SM tunnel set m2 dest-port 9605 </dev/null >"$LAB/shared.log" 2>&1
+    check "affected tunnels listed before modifying a shared port" grep -q 'shared by 2 tunnels: m2, m3' "$LAB/shared.log"
+    check "no confirmation -> nothing changed" bash -c "[[ \"\$(cat $LAB/ctl/etc/tunnels.conf)\" == '$before' ]] && $(declare -f fl); fl 9601 && ! fl 9605"
+    check "--only-this moves just m2 to 9602" SMQ tunnel set m2 dest-port 9602 --only-this
+    check "m2 on 9602, m3 still on 9601" bash -c "grep -q '^m2 .* @foreign1 9602 ' $LAB/ctl/etc/tunnels.conf && grep -q '^m3 .* @foreign1 9601 ' $LAB/ctl/etc/tunnels.conf"
+    check "m2 works after split" fwd_ok 5590 10.10.4.2 80
+    check "m3 works after split" fwd_ok 5591 10.10.4.2 80
+    check "m3 joins 9602" SMQ tunnel set m3 dest-port 9602
+    check "unused port 9601 closed on foreign1" bash -c "$(declare -f fl); ! fl 9601 && fl 9602"
+    check "confirmed shared change moves both tunnels (9602 -> 9604)" SMYQ tunnel set m2 dest-port 9604
+    check "both on 9604 in config, foreign listens 9604 not 9602" bash -c "[[ \$(grep -c '@foreign1 9604 ' $LAB/ctl/etc/tunnels.conf) == 2 ]] && $(declare -f fl); fl 9604 && ! fl 9602"
+    check "m2 works after shared change" fwd_ok 5590 10.10.4.2 80
+    check "m3 works after shared change" fwd_ok 5591 10.10.4.2 80
+    # Primary port through the tunnel menu path (main is the only user of the endpoint's tunnel port).
+    check "tunnel set main dest-port 9444 moves the endpoint tunnel port" SMQ tunnel set main dest-port 9444
+    check "endpoint tunnel port is now 9444; 9443 closed" bash -c "grep -q '^foreign1 10.10.2.2 9444 ' $LAB/ctl/etc/endpoints.conf && $(declare -f fl); fl 9444 && ! fl 9443"
+    check "main works on 9444" fwd_ok 5577 10.10.4.2 80
+
+    # --- port conflicts ---
+    ip netns exec sm-foreign python3 -c 'import socket,time;s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind(("0.0.0.0",9700));s.listen();time.sleep(60)' & local busy=$!; sleep 0.5
+    before="$(cat "$LAB/ctl/etc/tunnels.conf")"; local nb; nb="$(nft_sig sm-iran)"
+    SM tunnel set m2 dest-port 9700 --only-this >"$LAB/conflict.log" 2>&1; local rc=$?
+    check "port used by another foreign service is refused" bash -c "[[ $rc == 9 ]] && grep -q 'already used by another service' $LAB/conflict.log"
+    check "conflict: local config and NAT unchanged" bash -c "[[ \"\$(cat $LAB/ctl/etc/tunnels.conf)\" == '$before' && \"\$($(declare -f nft_sig); nft_sig sm-iran)\" == '$nb' ]]"
+    kill $busy 2>/dev/null
+    checknot "foreign admin SSH port refused as destination port" SMQ tunnel set m2 dest-port 22 --only-this
+    checknot "new managed tunnel on the foreign admin port refused" SMQ tunnel add bad2 --port 5592 --endpoint foreign1 --dest-port 22
+
+    # --- management connection failure ---
+    ip netns exec sm-foreign nft -f - <<'EOF'
+table inet test_mgmt_block {
+    chain in { type filter hook input priority 0; policy accept; tcp dport 22 drop; }
+}
+EOF
+    before="$(cat "$LAB/ctl/etc/tunnels.conf")"; nb="$(nft_sig sm-iran)"
+    SM tunnel set m2 dest-port 9710 --only-this >"$LAB/mgmtfail.log" 2>&1; rc=$?
+    check "management connection failure aborts (exit 11)" bash -c "[[ $rc == 11 ]] && grep -q 'nothing was modified' $LAB/mgmtfail.log"
+    check "mgmt failure: local config and NAT unchanged" bash -c "[[ \"\$(cat $LAB/ctl/etc/tunnels.conf)\" == '$before' && \"\$($(declare -f nft_sig); nft_sig sm-iran)\" == '$nb' ]]"
+    checknot "mgmt failure: foreign not reconfigured" bash -c "$(declare -f fl); fl 9710"
+    check "mgmt failure: forwarding unaffected" fwd_ok 5590 10.10.4.2 80
+    checknot "new managed port cannot be added while unreachable" SMQ tunnel add m4 --port 5592 --endpoint foreign1 --dest-port 9720
+    check "tunnel sharing a port can be deleted while unreachable" SMYQ tunnel delete m3
+    SMY tunnel delete m2 >"$LAB/rmonly.log" 2>&1; rc=$?
+    check "removal-only change applied locally while unreachable (with warning)" bash -c "[[ $rc == 0 ]] && grep -q 'only removes port' $LAB/rmonly.log && ! grep -q '^m2 ' $LAB/ctl/etc/tunnels.conf"
+    ip netns exec sm-foreign nft delete table inet test_mgmt_block
+    check "re-sync closes the obsolete port afterwards" bash -c "$(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") endpoint configure foreign1 >/dev/null 2>&1 && $(declare -f fl); ! fl 9604 && fl 9444"
+
+    # --- coordinated rollback: path verification fails after the remote change ---
+    ip netns exec sm-iran nft -f - <<'EOF'
+table inet test_block2 {
+    chain out { type filter hook output priority 0; policy accept; ip daddr 10.10.2.2 tcp dport 9810 drop; }
+}
+EOF
+    check "add tunnel m5 on foreign port 9800" SMQ tunnel add m5 --port 5593 --endpoint foreign1 --dest-port 9800
+    before="$(cat "$LAB/ctl/etc/tunnels.conf")"
+    SM tunnel set m5 dest-port 9810 >"$LAB/rb2.log" 2>&1; rc=$?
+    check "unverifiable destination port change rolled back (exit 10)" bash -c "[[ $rc == 10 ]] && grep -q 'rolling back both servers' $LAB/rb2.log"
+    check "rollback: foreign back on 9800, 9810 closed" bash -c "$(declare -f fl); fl 9800 && ! fl 9810"
+    check "rollback: local config unchanged" bash -c "[[ \"\$(cat $LAB/ctl/etc/tunnels.conf)\" == '$before' ]]"
+    check "rollback: tunnel still works" fwd_ok 5593 10.10.4.2 80
+    ip netns exec sm-iran nft delete table inet test_block2
+    # --- coordinated rollback: local NAT apply fails after the remote change ---
+    mkdir -p "$LAB/fakebin"; printf '#!/bin/sh\ncase "$*" in *-f*) echo "simulated failure" >&2; exit 1;; esac\nexec /usr/sbin/nft "$@"\n' >"$LAB/fakebin/nft"; chmod +x "$LAB/fakebin/nft"
+    I bash -c "PATH=$LAB/fakebin:\$PATH $LAB/ctl/bin/ssh-manager tunnel set m5 dest-port 9820" >"$LAB/rb3.log" 2>&1; rc=$?
+    rm -rf "$LAB/fakebin"
+    check "NAT failure after remote change rolls back both servers" bash -c "[[ $rc == 10 ]] && grep -q 'restored to remote backup' $LAB/rb3.log"
+    check "rollback: foreign not left on 9820" bash -c "$(declare -f fl); fl 9800 && ! fl 9820"
+    check "rollback: config still 9800" grep -q '^m5 .* @foreign1 9800 ' "$LAB/ctl/etc/tunnels.conf"
+    check "rollback: tunnel works" fwd_ok 5593 10.10.4.2 80
+
+    # --- restore of a previous configuration reconfigures the foreign server ---
+    local id; id="$(SM backup create | awk '{print $NF}')"
+    check "change m5 to 9830" SMQ tunnel set m5 dest-port 9830
+    check "restore backup with m5 on 9800" SMYQ backup restore "$id"
+    check "restore: foreign listens on 9800 again, 9830 closed" bash -c "$(declare -f fl); fl 9800 && ! fl 9830"
+    check "restore: NAT targets 9800" nat_to '10.10.2.2:9800'
+    check "restore: tunnel works" fwd_ok 5593 10.10.4.2 80
+    check "delete m5 (closes 9800 remotely)" SMYQ tunnel delete m5
+    check "foreign1 back to its tunnel port only" bash -c "$(declare -f fl); ! fl 9800 && fl 9444"
+
+    # --- direct (unmanaged) destination: NAT only, foreign servers untouched ---
+    SM tunnel set web dest-port 81 >"$LAB/direct.log" 2>&1
+    check "unmanaged destination change is NAT-only (no remote steps)" bash -c "grep -q 'only the NAT rule' $LAB/direct.log && ! grep -q '/9\\]' $LAB/direct.log"
+    SM tunnel set web dest-port 80 >/dev/null 2>&1
+}
+
+# --- application-owned firewall openings on the foreign server -----------------------------------
+F2() { ip netns exec sm-foreign2 "$@"; }
+T_endpoint_firewall() {
+    : >"$LAB/dport.log"
+    # Restrictive host firewall on foreign2: default DROP; admin SSH allowed; a banned source first.
+    F2 iptables -A INPUT -s 10.10.9.9 -j DROP
+    F2 iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    F2 iptables -A INPUT -i lo -j ACCEPT
+    F2 iptables -A INPUT -p tcp --dport 2200 -j ACCEPT
+    F2 iptables -P INPUT DROP
+    checknot "restrictive firewall blocks the tunnel port before configure" banner_via 5567
+    check "endpoint configure opens the firewall (coordinated, verified)" SMQ endpoint configure foreign2
+    check "own chain SSHM-EP-IN accepts 9022" bash -c "ip netns exec sm-foreign2 iptables -S SSHM-EP-IN | grep -q 'dports 9022'"
+    check "jump placed after the admin's ban rule (ban keeps precedence)" bash -c "ip netns exec sm-foreign2 iptables -S INPUT | grep -n . | awk -F: '/10.10.9.9/{b=\$1} /SSHM-EP-IN/{j=\$1} END{exit !(b && j && b<j)}'"
+    check "tunnel through firewalled foreign2 works" fwd_ok 5567 10.10.4.2 80
+    check "status reports firewall=iptables" bash -c "$(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") endpoint status foreign2 | grep -q 'firewall=iptables'"
+    check "destination port change updates the firewall (9022 -> 9023)" SMQ tunnel set t2 dest-port 9023
+    check "firewall now allows 9023, not 9022" bash -c "ip netns exec sm-foreign2 iptables -S SSHM-EP-IN | grep -q 'dports 9023' && ! ip netns exec sm-foreign2 iptables -S SSHM-EP-IN | grep -q 'dports 9022'"
+    check "exactly one jump rule" bash -c "[[ \$(ip netns exec sm-foreign2 iptables -S INPUT | grep -c SSHM-EP-IN) == 1 ]]"
+    check "tunnel works on 9023 through the firewall" fwd_ok 5567 10.10.4.2 80
+    # Firewall failure on the endpoint -> nothing changes on either server.
+    local fake="$LAB/f2/sbin/iptables-restore"
+    printf '#!/bin/sh\necho "simulated iptables-restore failure" >&2\nexit 1\n' >"$fake"; chmod +x "$fake"
+    local before; before="$(cat "$LAB/ctl/etc/tunnels.conf")"
+    SM tunnel set t2 dest-port 9024 >"$LAB/fwfail.log" 2>&1; local rc=$?
+    rm -f "$fake"
+    check "endpoint firewall failure -> coordinated rollback (exit 10)" bash -c "[[ $rc == 10 ]] && grep -q 'firewall could not be opened' $LAB/fwfail.log"
+    check "fw failure: foreign2 still on 9023, not 9024" bash -c "$(declare -f fl); fl 9023 sm-foreign2 && ! fl 9024 sm-foreign2"
+    check "fw failure: firewall still opens 9023" bash -c "ip netns exec sm-foreign2 iptables -S SSHM-EP-IN | grep -q 'dports 9023'"
+    check "fw failure: local config unchanged" bash -c "[[ \"\$(cat $LAB/ctl/etc/tunnels.conf)\" == '$before' ]]"
+    check "fw failure: tunnel still works" fwd_ok 5567 10.10.4.2 80
+    # Firewall openings survive a service restart (re-created by the helper).
+    F2 iptables -F SSHM-EP-IN
+    check "remote service restart re-creates the firewall opening" bash -c "$(printf '%q ' ip netns exec sm-iran env $ENVS SSHM_ASSUME_YES=1 "$LAB/ctl/bin/ssh-manager") endpoint restart foreign2 >/dev/null 2>&1 && ip netns exec sm-foreign2 iptables -S SSHM-EP-IN | grep -q 'dports 9023'"
+    check "admin SSH of foreign2 untouched (still reachable)" bash -c "ip netns exec sm-iran bash -c 'exec 3<>/dev/tcp/10.10.3.2/2200'"
+    # Back to the original port; then an open (non-restrictive) firewall: our chain is removed.
+    check "t2 back to the endpoint tunnel port" SMQ tunnel set t2 dest-port 9022
+    F2 iptables -P INPUT ACCEPT; F2 iptables -D INPUT -s 10.10.9.9 -j DROP
+    check "configure with a permissive firewall removes our openings" bash -c "$(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") endpoint configure foreign2 >/dev/null 2>&1 && ! ip netns exec sm-foreign2 iptables -S INPUT | grep -q SSHM-EP-IN"
+    F2 iptables -F INPUT
+    check "tunnel through foreign2 still works" fwd_ok 5567 10.10.4.2 80
 }
 
 T_dns() {
@@ -397,10 +554,11 @@ T_backup() {
 
 T_update() {
     local src="$LAB/upd-src"; rm -rf "$src"; cp -a "$REPO" "$src"; rm -rf "$src/.git"
-    echo 2.0.1 >"$src/VERSION"
+    local cur; cur="$(cat "$REPO/VERSION")"
+    echo "$cur.1" >"$src/VERSION"
     (cd "$src" && find bin lib remote systemd install.sh uninstall.sh VERSION -type f -print0 | xargs -0 sha256sum >SHA256SUMS)
     check "update from verified source directory" SMY update "$src"
-    check "version updated to 2.0.1" bash -c "$(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") version | grep -q 2.0.1"
+    check "version updated to $cur.1" bash -c "$(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") version | grep -qx 'ssh-manager $cur.1'"
     check "forwarding intact after update" fwd_ok 5577 10.10.4.2 80
     echo tampered >>"$src/lib/common.sh"
     checknot "tampered source refused (checksum)" SMY update "$src"
@@ -408,7 +566,7 @@ T_update() {
     checknot "tarball without --sha256 refused" SMY update "$LAB/rel.tgz"
     checknot "tarball with wrong sha256 refused" SMY update "$LAB/rel.tgz" --sha256 "$(printf '0%.0s' {1..64})"
     check "rollback to previous version" SMY update rollback
-    check "version back to 2.0.0" bash -c "$(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") version | grep -q 2.0.0"
+    check "version back to $cur" bash -c "$(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") version | grep -qx 'ssh-manager $cur'"
 }
 
 T_cli() {
@@ -483,7 +641,7 @@ T_units() {
     rm -rf "$d"
 }
 
-ALL=(T_units T_install T_dataplane T_restrictions T_mgmt_security T_multi T_changes T_dns T_recovery T_concurrency
+ALL=(T_units T_install T_dataplane T_restrictions T_mgmt_security T_multi T_changes T_dest_ports T_endpoint_firewall T_dns T_recovery T_concurrency
      T_firewall_safety T_inputs T_backup T_update T_cli T_legacy T_uninstall T_interactive_install)
 
 [[ "$(id -u)" -eq 0 ]] || { echo "run as root"; exit 2; }

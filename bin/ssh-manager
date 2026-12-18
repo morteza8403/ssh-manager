@@ -27,13 +27,18 @@ Config:    config show | config validate | config set KEY VALUE
 Tunnels:   tunnel list
            tunnel add NAME --port P (--endpoint EP [--dest-port P] | --dest HOST --dest-port P)
                       [--proto tcp|udp|both] [--listen ADDR] [--dns-interval S] [--disabled]
-           tunnel set NAME port|dest|dest-port|endpoint|listen|proto|dns-interval VALUE
+           tunnel set NAME port|dest|dest-port|endpoint|listen|proto|dns-interval VALUE [--only-this]
            tunnel enable|disable|delete|test NAME
+           (managed tunnels: a destination port change reconfigures the foreign server too,
+            coordinated with rollback on both servers; --only-this moves just this tunnel to
+            its own foreign port instead of changing a port shared with other tunnels)
 Endpoints: endpoint list
            endpoint add NAME --host H --tunnel-port P --admin-port P --user U
                       [--key PATH] [--fingerprint SHA256:...] [--boot-key PATH] [--mgmt-from CIDRS]
+                      [--no-deploy] [--no-enroll]
            endpoint enroll|repin|test|configure|start|stop|restart|status|info|logs NAME
            endpoint set-port NAME PORT      (coordinated change on both servers)
+           endpoint configure NAME          (deploy / re-sync the tunnel service, coordinated)
            endpoint set NAME KEY VALUE      (tunnel-service setting, then 'configure')
            endpoint set-host|set-admin-port|set-user NAME VALUE
            endpoint backup|backups NAME | endpoint restore NAME ID | endpoint remove NAME [--purge]
@@ -126,7 +131,7 @@ cmd_config() {
         validate) cfg_load && endpoints_load && tunnels_load && ok "Configuration valid." || { bad "Configuration invalid."; exit "$E_CONFIG"; } ;;
         set)      require_root config; [[ $# -eq 2 ]] || die "Usage: config set KEY VALUE" "$E_USAGE"
                   acquire_lock 60 || exit "$E_LOCK"; load_all; cfg_set "$1" "$2" || exit "$E_VALIDATION"
-                  commit_local config || exit
+                  coordinated_commit config || exit
                   [[ "$1" == HEALTH_INTERVAL ]] && write_timer_dropin
                   ok "$1 = $2" ;;
         *) die "Unknown config subcommand." "$E_USAGE" ;;
@@ -150,18 +155,19 @@ cmd_tunnel() {
     case "$sub" in
         list) tunnels_table ;;
         add)  require_root tunnel; tunnel_add_cli "$@" ;;
-        set)  require_root tunnel; [[ $# -eq 3 ]] || die "Usage: tunnel set NAME FIELD VALUE" "$E_USAGE"; tunnel_set "$1" "$2" "$3" ;;
+        set)  require_root tunnel; [[ $# -eq 3 || ( $# -eq 4 && "$4" == --only-this ) ]] || die "Usage: tunnel set NAME FIELD VALUE [--only-this]" "$E_USAGE"
+              tunnel_set "$@" ;;
         enable|disable)
               require_root tunnel; [[ $# -eq 1 ]] || die "Usage: tunnel $sub NAME" "$E_USAGE"
               local i; i="$(tunnel_index "$1")" || die "No such tunnel: $1" "$E_USAGE"
               local v=yes; [[ "$sub" == disable ]] && v=no
               if [[ "$v" == yes ]]; then check_incoming_port "${T_LPORT[i]}" "${T_PROTO[i]}" "${T_LADDR[i]}" "${T_NAME[i]}" || exit; fi
-              T_EN[i]="$v"; commit_local "tunnel-$sub" && ok "Tunnel $1 ${sub}d." ;;
+              T_EN[i]="$v"; coordinated_commit "tunnel-$sub" && ok "Tunnel $1 ${sub}d." ;;
         delete)
               require_root tunnel; [[ $# -eq 1 ]] || die "Usage: tunnel delete NAME" "$E_USAGE"
               local i; i="$(tunnel_index "$1")" || die "No such tunnel: $1" "$E_USAGE"
               confirm "Delete tunnel '$1'?" n || exit 0
-              tunnel_del_index "$i"; commit_local tunnel-delete || exit
+              tunnel_del_index "$i"; coordinated_commit tunnel-delete || exit
               rm -f -- "$(state_file "t_$1")" "$SSHM_RUN/state/t_$1.state"; ok "Tunnel $1 deleted." ;;
         test)
               [[ $# -eq 1 ]] || die "Usage: tunnel test NAME" "$E_USAGE"
@@ -189,11 +195,12 @@ tunnel_add_cli() {
         esac
         shift
     done
-    local target
+    local target e=""
     if [[ -n "$ep" ]]; then
         [[ -z "$dest" ]] || die "Use either --endpoint or --dest." "$E_USAGE"
-        endpoint_index "$ep" >/dev/null || die "No such endpoint: $ep" "$E_VALIDATION"
+        e="$(endpoint_index "$ep")" || die "No such endpoint: $ep" "$E_VALIDATION"
         target="@$ep"
+        [[ "$dport" == "${E_TPORT[e]}" ]] && dport="-"
     else
         [[ -n "$dest" ]] || die "--endpoint or --dest is required." "$E_USAGE"
         [[ "$dport" != "-" ]] || die "--dest-port is required with --dest." "$E_USAGE"
@@ -204,8 +211,16 @@ tunnel_add_cli() {
     check_incoming_port "$port" "$proto" "$listen" || exit
     T_NAME+=("$name"); T_PROTO+=("$proto"); T_LADDR+=("$listen"); T_LPORT+=("$port")
     T_TARGET+=("$target"); T_DPORT+=("$dport"); T_EN+=("$en"); T_INT+=("$int")
-    commit_local tunnel-add || exit
-    ok "Tunnel $name added: *:$port -> $target${dport/#-/}"
+    local -a force=()
+    if [[ -n "$e" ]]; then
+        local fp="${dport/#-/${E_TPORT[e]}}" others
+        [[ "$fp" == "${E_APORT[e]}" ]] && die "Port $fp is the administrative SSH port of $ep." "$E_VALIDATION"
+        others="$(ep_port_users "$e" "$fp" | tr ' ' '\n' | grep -vx -- "$name" | paste -sd' ' -)"
+        [[ -n "$others" ]] && note "Foreign port $fp on $ep is shared with: ${others// /, }"
+        ep_deployed "$e" || force=("$ep")
+    fi
+    coordinated_commit tunnel-add "${force[@]}" || exit
+    ok "Tunnel $name added: $listen:$port -> $target:$(tunnel_dest "$(tunnel_index "$name")" | cut -d' ' -f2)"
     local i; i="$(tunnel_index "$name")"
     [[ "$en" == yes ]] && { tunnel_test_path "$i" >/dev/null && ok "End-to-end path test passed." || warnp "Destination not reachable yet (rules are installed; see 'ssh-manager doctor')."; }
 }
@@ -230,8 +245,9 @@ tunnel_dest_sanity() {
 }
 
 tunnel_set() {
-    local name="$1" field="$2" val="$3" i
+    local name="$1" field="$2" val="$3" only="${4:-}" i
     i="$(tunnel_index "$name")" || die "No such tunnel: $name" "$E_USAGE"
+    local -a force=()
     case "$field" in
         port)        check_incoming_port "$val" "${T_PROTO[i]}" "${T_LADDR[i]}" "$name" || exit; T_LPORT[i]="$val" ;;
         listen)      v_listen_addr "$val" || die "Invalid listen address." "$E_VALIDATION"; T_LADDR[i]="$val"
@@ -243,26 +259,72 @@ tunnel_set() {
                      if [[ "${T_TARGET[i]}" == @* ]]; then
                          local e; e="$(endpoint_index "${T_TARGET[i]#@}")"
                          [[ "${T_DPORT[i]}" == "-" ]] && T_DPORT[i]="${E_TPORT[e]}"
-                         warnp "Tunnel detached from endpoint ${T_TARGET[i]} (now an unmanaged destination)."
+                         warnp "Tunnel detached from endpoint ${T_TARGET[i]} (now an unmanaged destination; NAT only)."
                      fi
                      T_TARGET[i]="${val,,}" ;;
-        endpoint)    endpoint_index "$val" >/dev/null || die "No such endpoint: $val" "$E_VALIDATION"; T_TARGET[i]="@$val"; T_DPORT[i]="-" ;;
+        endpoint)    local e; e="$(endpoint_index "$val")" || die "No such endpoint: $val" "$E_VALIDATION"
+                     T_TARGET[i]="@$val"; T_DPORT[i]="-"; ep_deployed "$e" || force=("$val") ;;
         dest-port)   is_port "$val" || die "Invalid port." "$E_VALIDATION"
-                     if [[ "${T_TARGET[i]}" == @* && "${T_DPORT[i]}" == "-" ]]; then
-                         note "This tunnel uses endpoint ${T_TARGET[i]}'s dedicated tunnel port; changing it is a coordinated"
-                         note "change of the endpoint (affects all its tunnels): ssh-manager endpoint set-port ${T_TARGET[i]#@} $val"
-                         confirm "Perform the coordinated endpoint port change now?" y || exit 0
-                         local e; e="$(endpoint_index "${T_TARGET[i]#@}")"
-                         change_endpoint_port "$e" "$val"; exit
+                     if [[ "${T_TARGET[i]}" == @* ]]; then
+                         tunnel_set_managed_dport "$i" "$val" "$only"; exit
                      fi
+                     note "Unmanaged destination: only the NAT rule on this server changes."
                      T_DPORT[i]="$val" ;;
         dns-interval) [[ "$val" == "-" ]] || v_dns_interval "$val" || die "Interval must be 30-86400 or '-'." "$E_VALIDATION"; T_INT[i]="$val" ;;
         *) die "Unknown field: $field" "$E_USAGE" ;;
     esac
     tunnel_validate "${T_NAME[i]}" "${T_PROTO[i]}" "${T_LADDR[i]}" "${T_LPORT[i]}" "${T_TARGET[i]}" "${T_DPORT[i]}" "${T_EN[i]}" "${T_INT[i]}" \
         || die "Resulting tunnel definition is invalid." "$E_VALIDATION"
-    commit_local tunnel-edit || exit
+    coordinated_commit tunnel-edit "${force[@]}" || exit
     ok "Tunnel $name: $field = $val"
+}
+
+# Destination port change of a managed tunnel: always reconfigures the foreign
+# server (coordinated transaction). If the current foreign port is shared with
+# other tunnels, they are listed and the administrator chooses: change the
+# shared port for all of them, or move only this tunnel to its own port.
+tunnel_set_managed_dport() {   # INDEX NEW_PORT [--only-this]
+    local i="$1" new="$2" only="${3:-}" ep="${T_TARGET[$1]#@}" e cur
+    e="$(endpoint_index "$ep")" || die "Endpoint $ep of tunnel ${T_NAME[i]} is not configured." "$E_CONFIG"
+    cur="${T_DPORT[i]}"; [[ "$cur" == "-" ]] && cur="${E_TPORT[e]}"
+    [[ "$new" == "$cur" ]] && { note "Destination port unchanged ($cur)."; exit 0; }
+    [[ "$new" == "${E_APORT[e]}" ]] && die "Port $new is the administrative SSH port of $ep; it is never used for tunnels." "$E_VALIDATION"
+    local users; users="$(ep_port_users "$e" "$cur")"
+    local -a uw; read -r -a uw <<<"$users"
+    local scope=shared
+    note "Tunnel ${T_NAME[i]}: foreign destination port on '$ep' $cur -> $new"
+    if (( ${#uw[@]} > 1 )); then
+        note "Foreign port $cur on '$ep' is shared by ${#uw[@]} tunnels: ${users// /, }"
+        if [[ "$only" == --only-this ]]; then scope=tunnel
+        elif [[ "$SSHM_ASSUME_YES" != 1 ]]; then
+            echo "  1) change the shared port for ALL of these tunnels (coordinated change of '$ep')"
+            echo "  2) move only '${T_NAME[i]}' to foreign port $new (the others keep $cur)"
+            echo "  0) cancel"
+            local ch; ask ch "Choice" 0 v_any
+            case "$ch" in 1) scope=shared ;; 2) scope=tunnel ;; *) note "Cancelled."; exit 0 ;; esac
+        else
+            note "Changing the shared port for all of them (--yes). Use --only-this to move just this tunnel."
+        fi
+    elif [[ "$only" == --only-this ]]; then scope=tunnel
+    fi
+    local u; u="$(ep_port_users "$e" "$new")"
+    [[ -n "$u" ]] && note "Port $new is already used on '$ep' by: ${u// /, } (the tunnels will share it)."
+    if [[ "$scope" == tunnel ]]; then
+        if [[ "$new" == "${E_TPORT[e]}" ]]; then T_DPORT[i]="-"; else T_DPORT[i]="$new"; fi
+    elif [[ "$cur" == "${E_TPORT[e]}" ]]; then
+        # Shared primary port: the endpoint's tunnel port moves, its tunnels follow.
+        E_TPORT[e]="$new"
+        local j; for ((j=0;j<${#T_NAME[@]};j++)); do
+            [[ "${T_TARGET[j]}" == "@$ep" && "${T_DPORT[j]}" == "$new" ]] && T_DPORT[j]="-"
+        done
+    else
+        local j; for ((j=0;j<${#T_NAME[@]};j++)); do
+            [[ "${T_TARGET[j]}" == "@$ep" && "${T_DPORT[j]}" == "$cur" ]] || continue
+            if [[ "$new" == "${E_TPORT[e]}" ]]; then T_DPORT[j]="-"; else T_DPORT[j]="$new"; fi
+        done
+    fi
+    coordinated_commit tunnel-dest-port "$ep" || exit
+    ok "Destination port of $( [[ "$scope" == shared ]] && echo "${users// /, }" || echo "${T_NAME[i]}" ) is now $new on '$ep' (both servers updated and verified)."
 }
 
 tunnel_test_cli() {
@@ -317,7 +379,8 @@ cmd_endpoint() {
         backups)   e="$(ep_idx "${1:-}")"; rssh "$e" list-backups; rssh_close "$e" ;;
         restore)   require_root endpoint; e="$(ep_idx "${1:-}")"; [[ -n "${2:-}" ]] || die "Usage: endpoint restore NAME ID" "$E_USAGE"
                    confirm "Restore ${E_NAME[e]} to backup $2?" n || exit 0
-                   rssh "$e" restore "$2" || exit "$E_REMOTE"; remote_cache_invalidate "$e"; rssh_close "$e" ;;
+                   rssh "$e" restore "$2" || exit "$E_REMOTE"; remote_cache_invalidate "$e"
+                   endpoint_check_sync "$e"; rssh_close "$e" ;;
         remove)    require_root endpoint; endpoint_remove "$@" ;;
         *) die "Unknown endpoint subcommand." "$E_USAGE" ;;
     esac
@@ -328,7 +391,7 @@ endpoints_table() {
     local e c i
     for ((e=0;e<${#E_NAME[@]};e++)); do
         c=0; for ((i=0;i<${#T_NAME[@]};i++)); do [[ "${T_TARGET[i]}" == "@${E_NAME[e]}" ]] && c=$((c+1)); done
-        printf '%-12s %-26s %-7s %-7s %-12s %-10s\n' "${E_NAME[e]}" "${E_HOST[e]}" "${E_TPORT[e]}" "${E_APORT[e]}" "${E_USER[e]}" "$c"
+        printf '%-12s %-26s %-7s %-7s %-12s %-10s\n' "${E_NAME[e]}" "${E_HOST[e]}" "$(ep_ports "$e" | tr ' ' ',')" "${E_APORT[e]}" "${E_USER[e]}" "$c"
     done
     (( ${#E_NAME[@]} )) || echo "  (no foreign servers configured)"
 }
@@ -337,24 +400,25 @@ endpoint_add_cli() {
     local name="${1:-}"; shift || true
     is_route_name "$name" || die "Invalid endpoint name." "$E_VALIDATION"
     endpoint_index "$name" >/dev/null && die "Endpoint $name already exists." "$E_VALIDATION"
-    local host="" tp="" ap="" user="" key="$SSHM_MGMT_KEY_DEFAULT" fp="" bk="" from="" noenroll=0
+    local host="" tp="" ap="" user="" key="$SSHM_MGMT_KEY_DEFAULT" fp="" bk="" from="" noenroll=0 nodeploy=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --host) host="${2,,}"; shift ;; --tunnel-port) tp="$2"; shift ;; --admin-port) ap="$2"; shift ;;
             --user) user="$2"; shift ;; --key) key="$2"; shift ;; --fingerprint) fp="$2"; shift ;;
             --boot-key) bk="$2"; shift ;; --mgmt-from) from="$2"; shift ;; --no-enroll) noenroll=1 ;;
+            --no-deploy) nodeploy=1 ;;
             *) die "Unknown option: $1" "$E_USAGE" ;;
         esac
         shift
     done
     endpoint_validate "$name" "$host" "$tp" "$ap" "$user" "$key" \
         || die "Invalid endpoint parameters (tunnel port and admin port must differ)." "$E_VALIDATION"
-    endpoint_add "$name" "$host" "$tp" "$ap" "$user" "$key" "$fp" "$bk" "$from" "$noenroll"
+    endpoint_add "$name" "$host" "$tp" "$ap" "$user" "$key" "$fp" "$bk" "$from" "$noenroll" "$nodeploy"
 }
 
 # endpoint_add NAME HOST TPORT APORT USER KEY FINGERPRINT BOOTKEY FROM NOENROLL
 endpoint_add() {
-    local name="$1" host="$2" tp="$3" ap="$4" user="$5" key="$6" fp="$7" bk="$8" from="$9" noenroll="${10:-0}"
+    local name="$1" host="$2" tp="$3" ap="$4" user="$5" key="$6" fp="$7" bk="$8" from="$9" noenroll="${10:-0}" nodeploy="${11:-0}"
     acquire_lock 60 || exit "$E_LOCK"
     if is_ipv4 "$host" && ip_is_forbidden "$host"; then die "Endpoint address $host is not allowed." "$E_VALIDATION"; fi
     note "Control plane : $user@$host:$ap  (administrative SSH, management only)"
@@ -371,7 +435,10 @@ endpoint_add() {
         warnp "Endpoint saved but not enrolled. Retry: ssh-manager endpoint enroll $name"
         return "$E_REMOTE"
     fi
-    ok "Endpoint $name enrolled. Next: 'ssh-manager endpoint configure $name' to deploy the tunnel service."
+    if (( nodeploy )); then ok "Endpoint $name enrolled (tunnel service not deployed yet)."; return 0; fi
+    note "Deploying the dedicated tunnel service on $name (port $tp)..."
+    coordinated_commit endpoint-deploy "$name" || { warnp "Enrolled, but deployment failed (rolled back). Retry: ssh-manager endpoint configure $name"; return "$E_REMOTE"; }
+    ok "Endpoint $name enrolled and its dedicated tunnel service deployed on port $tp."
 }
 
 endpoint_set_field() {
@@ -384,7 +451,7 @@ endpoint_set_field() {
         set-user)       is_remote_user "$v" || die "Invalid user." "$E_VALIDATION"; E_USER[e]="$v"
                         warnp "Re-enrol the endpoint so the management key is authorised for $v." ;;
     esac
-    commit_local endpoint-edit && ok "Endpoint ${E_NAME[e]} updated."
+    coordinated_commit endpoint-edit && ok "Endpoint ${E_NAME[e]} updated."
 }
 
 endpoint_test() {
@@ -395,10 +462,26 @@ endpoint_test() {
         t1="$(date +%s%N)"; ok "Management connection OK: $out ($(( (t1-t0)/1000000 )) ms incl. handshake)"
     else bad "Management connection failed."; return "$E_REMOTE"; fi
     local ip; ip="$(_endpoint_ip "$e")"
-    echo "Data plane: ${E_HOST[e]} (${ip:-unresolved}):${E_TPORT[e]}"
-    local b; b="$(ssh_banner "${ip:-${E_HOST[e]}}" "${E_TPORT[e]}" 5)"
-    if [[ "$b" == SSH-* ]]; then ok "Dedicated tunnel port answers: $b"; else bad "Dedicated tunnel port ${E_TPORT[e]} does not answer with SSH."; fi
+    local p b; for p in $(ep_ports "$e"); do
+        echo "Data plane: ${E_HOST[e]} (${ip:-unresolved}):$p  (tunnels: $(ep_port_users "$e" "$p" | sed 's/^$/none/'))"
+        b="$(ssh_banner "${ip:-${E_HOST[e]}}" "$p" 5)"
+        if [[ "$b" == SSH-* ]]; then ok "Dedicated tunnel port $p answers: $b"; else bad "Dedicated tunnel port $p does not answer with SSH."; fi
+    done
     rssh_close "$e"
+}
+
+# After a remote-only restore: the endpoint must still listen on what this server forwards to.
+endpoint_check_sync() {
+    local e="$1" st; st="$(rssh "$e" status)" || return 0
+    local -A S=(); kv_parse "$st" S
+    local have want; have="$(_pset "${S[config_ports]:-${S[config_port]:-}}")"; want="$(_pset "$(ep_ports "$e")")"
+    [[ "$have" == "$want" ]] && { ok "Remote port(s) match this server's forwarding ($want)."; return 0; }
+    warnp "Restored remote port(s) [$have] differ from what this server forwards to [$want]."
+    if confirm "Re-synchronise ${E_NAME[e]} to port(s) $want now (coordinated, with rollback)?" y; then
+        coordinated_commit endpoint-sync "${E_NAME[e]}"
+    else
+        note "Re-sync later with: ssh-manager endpoint configure ${E_NAME[e]}"
+    fi
 }
 
 endpoint_status() {
@@ -408,26 +491,14 @@ endpoint_status() {
     rssh_close "$e"
 }
 
-# Deploy/refresh the dedicated tunnel service with the current settings.
+# Deploy/refresh the dedicated tunnel service with the current settings and the
+# full port set, through the coordinated transaction (verify, NAT, path tests, rollback).
 endpoint_configure() {
     local e="$1"
     acquire_lock 60 || exit "$E_LOCK"
     epc_load "${E_NAME[e]}" || exit "$E_CONFIG"
-    local pc; pc="$(rssh "$e" port-check "${E_TPORT[e]}")" || exit "$E_REMOTE"
-    case "$pc" in
-        free|ours) ;;
-        admin) die "Tunnel port ${E_TPORT[e]} is the endpoint's administrative SSH port." "$E_VALIDATION" ;;
-        *) die "Tunnel port ${E_TPORT[e]} is used by another service on the endpoint." "$E_VALIDATION" ;;
-    esac
-    rssh "$e" deps >/dev/null || exit "$E_REMOTE"
-    local g; for g in $(epc_get ALLOW_GROUPS | tr ',' ' '); do
-        [[ "$(rssh "$e" ensure-group "$g")" == created ]] && note "Created empty group '$g' on ${E_NAME[e]}: add tunnel accounts with: usermod -aG $g USER"
-    done
-    remote_apply "$e" "${E_TPORT[e]}" || exit "$E_REMOTE"
-    local ip b; ip="$(_endpoint_ip "$e")"; b="$(ssh_banner "${ip:-${E_HOST[e]}}" "${E_TPORT[e]}" 6)"
-    if [[ "$b" == SSH-* ]]; then ok "Tunnel service on ${E_NAME[e]} reachable from this server on port ${E_TPORT[e]}."
-    else warnp "Service is running remotely but port ${E_TPORT[e]} is not reachable from here (provider/cloud firewall?)."; fi
-    rssh_close "$e"
+    coordinated_commit endpoint-configure "${E_NAME[e]}" || exit
+    ok "Tunnel service on ${E_NAME[e]} configured on port(s) $(ep_ports "$e" | tr ' ' ',') and verified from this server."
 }
 
 endpoint_remove() {
@@ -443,7 +514,8 @@ endpoint_remove() {
     fi
     local host="${E_HOST[e]}" port="${E_APORT[e]}"
     endpoint_del_index "$e"
-    commit_local endpoint-remove || exit
+    coordinated_commit endpoint-remove || exit
+    rm -f -- "$(state_file "e_$name")"
     rm -f -- "$(epc_file "$name")"
     local entry; [[ "$port" == 22 ]] && entry="$host" || entry="[$host]:$port"
     ssh-keygen -R "$entry" -f "$SSHM_KNOWN_HOSTS" >/dev/null 2>&1; rm -f "$SSHM_KNOWN_HOSTS.old"

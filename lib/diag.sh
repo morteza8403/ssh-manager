@@ -108,7 +108,10 @@ doctor() {
                 d_ok "${E_NAME[e]}: management SSH ${E_USER[e]}@${E_HOST[e]}:${E_APORT[e]} OK (helper ${S[helper_version]:-?})"
                 if [[ "${S[state]:-}" == active ]]; then d_ok "${E_NAME[e]}: dedicated tunnel service active, listening on ${S[listening]:-?}"
                 else d_bad "${E_NAME[e]}: dedicated tunnel service ${S[state]:-unknown}" "Foreign Server Management -> Start remote tunnel service"; fi
-                [[ ",${S[listening]:-}," == *",${E_TPORT[e]},"* ]] || d_bad "${E_NAME[e]}: not listening on configured tunnel port ${E_TPORT[e]}" "Re-apply the tunnel service configuration."
+                local p; for p in $(ep_ports "$e"); do
+                    [[ ",${S[listening]:-}," == *",$p,"* ]] || d_bad "${E_NAME[e]}: not listening on tunnel port $p (tunnels: $(ep_port_users "$e" "$p"))" "ssh-manager endpoint configure ${E_NAME[e]}"
+                done
+                [[ "${S[firewall]:-none}" == failed ]] && d_bad "${E_NAME[e]}: endpoint firewall openings failed" "ssh-manager endpoint configure ${E_NAME[e]}"
                 [[ "${S[helper_version]:-}" == "$SSHM_VERSION" ]] || d_warn "${E_NAME[e]}: helper version ${S[helper_version]:-?} differs from controller $SSHM_VERSION" "Re-enrol the endpoint to upgrade its helper."
                 rssh_close "$e"
             else

@@ -242,12 +242,16 @@ initial_config() {
     local -a eargs=(--host "$host" --tunnel-port "$tport" --admin-port "$aport" --user "$user")
     [[ -n "$bootkey" ]] && eargs+=(--boot-key "$bootkey")
     [[ -n "$OPT_FP" ]] && eargs+=(--fingerprint "$OPT_FP")
-    if ! "$SSHM_BIN" endpoint add "$OPT_EPNAME" "${eargs[@]}"; then
+    if ! "$SSHM_BIN" endpoint add "$OPT_EPNAME" "${eargs[@]}" --no-deploy; then
         bad "Remote enrolment failed. Fix access and run: ssh-manager endpoint enroll $OPT_EPNAME"
         return 1
     fi
-    "$SSHM_BIN" endpoint configure "$OPT_EPNAME" || { bad "Remote tunnel service deployment failed (see above)."; return 1; }
-    "$SSHM_BIN" tunnel add "$OPT_TNAME" --port "$port" --endpoint "$OPT_EPNAME" || { bad "Tunnel creation failed."; return 1; }
+    # One coordinated transaction: remote port check, backups, dedicated sshd + firewall on the
+    # foreign server, reachability check, NAT here, end-to-end test; rollback on both on failure.
+    if ! "$SSHM_BIN" tunnel add "$OPT_TNAME" --port "$port" --endpoint "$OPT_EPNAME"; then
+        bad "Tunnel deployment failed and was rolled back (see above). Retry: ssh-manager tunnel add $OPT_TNAME --port $port --endpoint $OPT_EPNAME"
+        return 1
+    fi
 }
 v_any_12() { [[ "$1" == 1 || "$1" == 2 ]]; }
 

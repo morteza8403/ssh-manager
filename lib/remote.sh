@@ -177,18 +177,41 @@ remote_status_cached() {   # INDEX -> prints helper status (cache up to STATUS_C
 }
 remote_cache_invalidate() { rm -f -- "$SSHM_RUN/cache/status-${E_NAME[$1]}"; }
 
-# Push the endpoint's tunnel-service configuration. remote_apply INDEX PORT [EXTRA_PORT]
+# Helper features this controller relies on (multi-port, firewall, deconfigure).
+SSHM_HELPER_MIN="2.1.0"
+helper_version_ok() {   # helper_version_ok "sshm-remote X.Y.Z"
+    local v="${1##* }"
+    [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    [[ "$(printf '%s\n%s\n' "$SSHM_HELPER_MIN" "$v" | sort -V | head -n1)" == "$SSHM_HELPER_MIN" ]]
+}
+
+# Push the endpoint's tunnel-service configuration (validated, firewall-opened and
+# reloaded by the helper, which restores its previous state itself on failure).
+# remote_apply INDEX PRIMARY_PORT [EXTRA_PORTS_CSV]
+SSHM_RAPPLY_OUT="" SSHM_RAPPLY_RC=0
 remote_apply() {
     local i="$1" port="$2" extra="${3:-}"
     epc_load "${E_NAME[i]}" || return "$E_CONFIG"
-    local -a args=(apply); [[ -n "$extra" ]] && args+=("$extra")
-    local outp
-    outp="$( { printf 'PORT=%s\n' "$port"; epc_render; } | rssh "$i" "${args[@]}")"
-    local rc=$?
+    local outp rc of; of="$(mktemp)"
+    # Not in a command substitution: rssh must set SSHM_RSSH_ERR in this shell.
+    rssh "$i" apply >"$of" < <(printf 'PORT=%s\nEXTRA_PORTS=%s\n' "$port" "$extra"; epc_render)
+    rc=$?; outp="$(cat "$of")"; rm -f -- "$of"
+    SSHM_RAPPLY_OUT="$outp" SSHM_RAPPLY_RC=$rc
     remote_cache_invalidate "$i"
     if (( rc != 0 )); then
-        log_error "Remote apply on '${E_NAME[i]}' failed: ${SSHM_RSSH_ERR:-exit $rc}"
+        local why
+        case "$rc" in
+            4) why="the generated sshd configuration was rejected by 'sshd -t'" ;;
+            6) why="the endpoint firewall could not be opened for the port(s)" ;;
+            7) why="the dedicated sshd did not come up on the port(s)" ;;
+            9) why="a port is already used by another service or is the administrative SSH port" ;;
+            "$E_REMOTE") why="management connection failed" ;;
+            *) why="exit $rc" ;;
+        esac
+        log_error "Remote apply on '${E_NAME[i]}' failed: $why. ${SSHM_RSSH_ERR}"
         return "$E_REMOTE"
     fi
-    log_info "Endpoint '${E_NAME[i]}': $outp"
+    local w; w="$(sed -n 's/^warning=//p' <<<"$outp")"
+    [[ -n "$w" ]] && log_warn "Endpoint '${E_NAME[i]}': $w"
+    log_info "Endpoint '${E_NAME[i]}': $(grep -v '^warning=' <<<"$outp")"
 }

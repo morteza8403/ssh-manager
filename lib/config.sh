@@ -168,16 +168,18 @@ declare -gA EPC_VALIDATOR=(
     [BLOCK_PRIVATE_EGRESS]=is_yesno [MAX_STARTUPS]=v_max_startups
     [CLIENT_ALIVE_INTERVAL]=v_alive [LOGIN_GRACE]=v_login_grace
     [MAX_AUTH_TRIES]=v_auth_tries [SSH_LOG_LEVEL]=v_ssh_loglevel
+    [FIREWALL]=v_fw_mode
 )
 declare -gA EPC_DEFAULT=(
     [LISTEN]="*" [ALLOW_GROUPS]=sshtunnel [ALLOW_USERS]="" [PASSWORD_AUTH]=no
     [SESSION_MODE]=deny [PERMIT_OPEN]=any [ALLOWED_SOURCES]="" [BLOCK_PRIVATE_EGRESS]=yes
     [MAX_STARTUPS]=10:30:60 [CLIENT_ALIVE_INTERVAL]=30 [LOGIN_GRACE]=30 [MAX_AUTH_TRIES]=3
-    [SSH_LOG_LEVEL]=INFO
+    [SSH_LOG_LEVEL]=INFO [FIREWALL]=auto
 )
 EPC_KEYS=(LISTEN ALLOW_GROUPS ALLOW_USERS PASSWORD_AUTH SESSION_MODE PERMIT_OPEN ALLOWED_SOURCES
-          BLOCK_PRIVATE_EGRESS MAX_STARTUPS CLIENT_ALIVE_INTERVAL LOGIN_GRACE MAX_AUTH_TRIES SSH_LOG_LEVEL)
+          BLOCK_PRIVATE_EGRESS MAX_STARTUPS CLIENT_ALIVE_INTERVAL LOGIN_GRACE MAX_AUTH_TRIES SSH_LOG_LEVEL FIREWALL)
 
+v_fw_mode()      { [[ "$1" == auto || "$1" == no ]]; }
 v_listen_addr()  { [[ "$1" == "*" ]] || is_ipv4 "$1"; }
 v_session_mode() { [[ "$1" == deny || "$1" == hold ]]; }
 v_alive()        { is_int_range "$1" 0 3600; }
