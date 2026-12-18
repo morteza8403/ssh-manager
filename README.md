@@ -153,10 +153,15 @@ Run `sudo ssh-manager` for the interactive menu:
 The header comes from local state and from what the 60-second health check last
 recorded: opening the menu never connects to a foreign server.
 
-* **Manage Tunnels:** list, add, edit, enable/disable, delete, test. *Edit* shows every
-  setting of the tunnel in one form (incoming port, destination server or host,
-  destination port, protocol, listen address, DNS interval) and applies all changes in
-  one operation, on both servers when a foreign server is involved.
+* **Manage Tunnels:** list, add, edit, enable/disable, delete, test. Tunnels here are
+  always managed by an enrolled foreign server. *Edit* asks for three things only:
+  incoming port, foreign server (name, domain or IP: the address of an enrolled server is
+  recognised as that server) and destination port. Every save synchronises the foreign
+  server from its actual state, like `endpoint set-port`: the dedicated sshd
+  (`sshm-tunnel.service`) is configured, validated, reloaded and checked to be listening
+  on the port, and only then is the NAT rule changed. On failure both servers are rolled
+  back and the real error is shown; "updated" is printed only after the remote side is
+  verified.
 * **Manage Foreign Servers:** list, add, edit, test connection, remove. Adding enrols the
   server (host key confirmation, dedicated management key, helper) and deploys the
   dedicated tunnel sshd automatically. *Edit* changes the address, admin port, admin user
@@ -167,13 +172,16 @@ recorded: opening the menu never connects to a foreign server.
   signature policy), tunnel-service authentication (passwords, PAM, allowed sources and
   targets, MaxAuthTries, egress), automatic recovery, resource monitoring, detailed logs,
   backup and restore, remote helper maintenance (helper upgrade, re-enrolment, service
-  start/stop/drain/restart, closing sessions) and application settings.
+  start/stop/drain/restart, closing sessions), application settings and **Unmanaged
+  forwarding (NAT only)**: list, add, edit and delete routes to arbitrary hosts where only
+  this server's NAT rule is used and no remote server is configured. SSH Manager never
+  picks this mode on its own.
 
 ### Non-interactive commands (automation)
 
 ```bash
 ssh-manager status | start | stop | restart | logs [-f] | doctor | config | version
-ssh-manager tunnel add web --port 6080 --dest example.org --dest-port 443
+ssh-manager tunnel add web --port 6080 --dest example.org --dest-port 443   # unmanaged NAT-only route
 ssh-manager tunnel add t2  --port 5567 --endpoint foreign2
 ssh-manager tunnel add t3  --port 5568 --endpoint foreign1 --dest-port 9600   # foreign sshd is configured too
 ssh-manager tunnel edit t3 --port 5569 --dest-port 9601 --dns-interval 120     # several settings, one operation
@@ -271,7 +279,16 @@ are listed and you choose: change the shared port for all of them, or move only 
 tunnel to its own port (`--only-this`). Without a confirmation nothing changes; `--yes`
 confirms the shared change.
 
-* **Unmanaged destinations** (`--dest HOST`) still change only the NAT rule on Iran.
+* **Unmanaged destinations** (`--dest HOST`) change only the NAT rule on Iran. A managed
+  tunnel is never turned into one silently: `--dest` with the address of an enrolled
+  foreign server keeps the tunnel managed by it, any other host is refused unless
+  `--unmanaged` is given. `tunnel add --dest` with an enrolled server's address is refused
+  too (use `--endpoint`).
+* **Repairing 2.1.0 tunnels.** In 2.1.0, typing the foreign server's IP into the menu's
+  destination field silently detached the tunnel to NAT-only, so later destination port
+  changes never reached the foreign server. `doctor` lists such tunnels; open them in
+  Manage Tunnels → Edit (or run `ssh-manager tunnel edit NAME --endpoint SERVER
+  --dest-port PORT`) to make them managed again and configure the port.
 * **Removing a port** (deleting a tunnel, for example) still works while the foreign
   server is unreachable. The change is recorded and `doctor` reports the port that is
   still open. The reconcile timer closes it automatically once the server is reachable
@@ -394,6 +411,7 @@ password enrolment and UFW/firewalld on two disposable VMs. See [docs/TESTING.md
 * حساب‌های کاربری سرور خارج توسط سیستم دیگری مدیریت می‌شوند. SSH Manager هیچ گروه یا محدودیت کاربری اضافه نمی‌کند: هر حساب معتبر لینوکسی (موجود یا جدید) با رمز یا کلید خودش فقط برای تونل وارد می‌شود. ورود root، شِل، اجرای دستور، PTY، SFTP و SCP همیشه مسدود است.
 * ارتقا از 2.0.0: برای حذف محدودیت قدیمی گروه `sshtunnel`، یک بار از سرور ایران `ssh-manager endpoint enroll NAME` را اجرا کنید.
 * تغییر پورت تونل خارج: `ssh-manager endpoint set-port foreign1 9443`. این تغییر روی هر دو سرور هماهنگ انجام می‌شود و در صورت خطا به‌طور خودکار برمی‌گردد.
+* نسخهٔ 2.1.1: فرم Edit Tunnel فقط پورت ورودی، سرور خارج (نام، دامنه یا IP) و پورت مقصد را می‌پرسد. هر ذخیره پورت را روی sshd اختصاصی سرور خارج تنظیم و بررسی می‌کند و فقط پس از موفقیت، NAT را تغییر می‌دهد. مسیرهای فقط-NAT (بدون پیکربندی سرور خارج) فقط از «تنظیمات پیشرفته ← Unmanaged forwarding» ساخته می‌شوند. تونل‌هایی که در 2.1.0 به اشتباه فقط-NAT شده‌اند را `doctor` نشان می‌دهد؛ با یک بار Edit دوباره مدیریت‌شده می‌شوند.
 * تغییر پورت مقصد یک تونل مدیریت‌شده (`ssh-manager tunnel edit NAME --dest-port PORT` یا منوی Manage Tunnels) فقط قانون NAT را عوض نمی‌کند: sshd اختصاصی و فایروال سرور خارج هم به‌طور خودکار تنظیم، بررسی و در صورت خطا روی هر دو سرور برگردانده می‌شوند. اگر چند تونل از یک پورت استفاده کنند، فهرست آن‌ها نمایش داده می‌شود و تأیید گرفته می‌شود.
 * توقف عمدی سرویس تونل خارج (`ssh-manager endpoint stop NAME`) پس از ریبوت و توسط بازیابی خودکار لغو نمی‌شود. با `--terminate` اتصال‌های فعلی هم قطع می‌شوند.
 * عیب‌یابی: `sudo ssh-manager doctor` · لاگ‌ها: `sudo ssh-manager logs -f`

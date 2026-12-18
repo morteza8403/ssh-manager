@@ -1,5 +1,41 @@
 # Changelog
 
+## 2.1.1: Edit Tunnel always configures the foreign server
+
+### Fixed
+* **Manage Tunnels → Edit Tunnel did not apply a changed destination port on the foreign
+  server.** Root cause: entering the foreign server's domain or IP in the edit form's
+  "destination" field silently turned the managed tunnel into an unmanaged NAT-only route;
+  only the local NAT rule changed and the edit still reported success. Every later edit of
+  that tunnel was NAT-only too. In addition a destination port edit skipped the foreign
+  server whenever the saved configuration already listed the port.
+* A managed tunnel is never converted to NAT-only silently. The address (domain, IP or
+  resolved IP) of an enrolled foreign server is recognised as that server; any other host
+  is refused for a managed tunnel unless `--unmanaged` is given.
+* Every destination port change of a managed tunnel (menu or `tunnel edit/set`) runs the
+  coordinated transaction against the foreign server's actual state, like `endpoint
+  set-port`: dedicated sshd configured, `sshd -t`, reload, then the controller checks that
+  the port is served by `sshm-tunnel.service` (not just "something listening") and that it
+  is reachable; NAT is updated only after that. Failure rolls back both servers and shows
+  the real error. Success is reported only after the remote side is verified.
+* The foreign helper (2.1.1) waits until the requested ports belong to the dedicated
+  sshd's process and fails the apply (restoring the previous configuration) otherwise.
+
+### Changed
+* Edit Tunnel asks only for incoming port, foreign server and destination port. Add
+  Tunnel creates managed tunnels only.
+* Unmanaged NAT-only forwarding moved to Advanced Settings → Unmanaged forwarding (list,
+  add, edit, delete). `tunnel add --dest` with an enrolled server's address is refused;
+  new `--unmanaged` flag for `tunnel add`, `tunnel edit` and `tunnel set … dest`.
+* `doctor` lists tunnels that 2.1.0 turned into NAT-only routes to an enrolled server and
+  shows the command to re-attach them; Edit Tunnel re-attaches them in one save.
+
+### Tests
+* New menu-driven regression test (`T_menu_dport`): repeated destination port changes,
+  IP recognition, refused non-enrolled host, drift re-sync, occupied port rollback,
+  re-attaching a 2.1.0-damaged tunnel, after simulated controller and foreign reboots,
+  after `install.sh --upgrade`, shared-port prompts.
+
 ## 2.1.0: simpler, automatic, self-updating
 
 Upgrade from 2.0.x once with `git pull` + `sudo bash install.sh --upgrade` (or 2.0.x's

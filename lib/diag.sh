@@ -24,6 +24,13 @@ doctor() {
         if [[ "${T_TARGET[i]}" == @* ]] && ! endpoint_index "${T_TARGET[i]#@}" >/dev/null; then
             d_bad "Tunnel '${T_NAME[i]}' references missing endpoint ${T_TARGET[i]}" "Edit the tunnel or add the endpoint."
         fi
+        # A NAT-only route to an enrolled foreign server's address (e.g. detached by the
+        # 2.1.0 Edit Tunnel bug): its port is not configured on that server.
+        if [[ "${T_TARGET[i]}" != @* ]]; then
+            local dm; dm="$(endpoint_by_host "${T_TARGET[i]}" 2>/dev/null)"
+            [[ -n "$dm" ]] && d_warn "Tunnel '${T_NAME[i]}' is an unmanaged NAT-only route to foreign server '$dm' (${T_TARGET[i]}:${T_DPORT[i]}); that port is not managed there" \
+                "Make it managed again: Manage Tunnels -> Edit, or ssh-manager tunnel edit ${T_NAME[i]} --endpoint $dm --dest-port ${T_DPORT[i]}"
+        fi
     done
 
     echo "${C_BLD}-- System${C_RST}"

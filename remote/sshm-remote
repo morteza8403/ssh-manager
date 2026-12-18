@@ -21,7 +21,7 @@ set -f                       # no globbing of received data (re-enabled locally 
 umask 077
 export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-VERSION="2.1.0"
+VERSION="2.1.1"
 ETC=/etc/sshm-endpoint
 VAR=/var/lib/sshm-endpoint
 CONF="$ETC/endpoint.conf"
@@ -611,6 +611,19 @@ wait_ports() {   # wait_ports PORT... (up to ~6s)
     return 1
 }
 
+# Like wait_ports, but each port must be bound by OUR sshd (sshm-tunnel), not by
+# any process. Returns 1 (after ~6s) if a port is missing or owned by something else.
+wait_ours() {
+    local i p okc mine
+    for ((i=0; i<30; i++)); do
+        okc=1; mine="$(our_ports)"
+        for p in "$@"; do grep -qx "$p" <<<"$mine" || okc=0; done
+        (( okc )) && return 0
+        sleep 0.2
+    done
+    return 1
+}
+
 wait_all() { local -a p; read -r -a p <<<"$(all_ports)"; wait_ports "${p[@]}"; }
 
 # --- backups --------------------------------------------------------------------------------
@@ -715,11 +728,17 @@ v_apply() {   # apply [EXTRA_PORT]  (settings on stdin: PORT, EXTRA_PORTS, servi
         return 0
     fi
     if svc_active; then svc_reload || okk=0; else svc_start || okk=0; fi
-    if (( okk )); then wait_ports "${ports[@]}" || okk=0; fi
+    local missing=""
+    if (( okk )); then
+        if ! wait_ours "${ports[@]}"; then
+            okk=0; local mine; mine="$(our_ports)"
+            for p in "${ports[@]}"; do grep -qx "$p" <<<"$mine" || missing+="${missing:+,}$p"; done
+        fi
+    fi
     if (( ! okk )); then
-        log "apply failed for port(s) ${ports[*]}; rolling back"
+        log "apply failed for port(s) ${ports[*]}${missing:+ (not served by $UNIT: $missing)}; rolling back"
         _apply_undo
-        fail "dedicated sshd did not come up on port(s) ${ports[*]}; previous configuration restored (backup $bid)" 7
+        fail "dedicated sshd ($UNIT) is not listening on port(s) ${missing:-${ports[*]}}; previous configuration restored (backup $bid)" 7
     fi
     apply_source_filter "$(ports_csv)"
     log "applied configuration: ports=$(ports_csv) firewall=$FW_RESULT"

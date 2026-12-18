@@ -170,69 +170,148 @@ menu_tunnels() {
     done
 }
 
-menu_tunnel_add() {
-    load_all
-    local name port mode ep dest dport
-    ask name "Tunnel name (a-z 0-9 _ -)" "" is_route_name
-    ask port "Incoming port on this server" "" is_port
-    if (( ${#E_NAME[@]} )); then
-        echo "Destination: 1) a managed foreign server (configured automatically)   2) any host:port (NAT only)"
-        ask mode "Choice" 1 v_12
-    else mode=2; fi
-    if [[ "$mode" == 1 ]]; then
-        if (( ${#E_NAME[@]} == 1 )); then ep="${E_NAME[0]}"; echo "  Foreign server: $ep"; else _pick_endpoint ep || return 1; fi
-        local e; e="$(endpoint_index "$ep")"
-        echo "  The foreign server's dedicated tunnel service is set to listen on the destination port"
-        echo "  automatically (checked, backed up, verified; rolled back on both servers on failure)."
-        ask dport "Destination port on $ep" "${E_TPORT[e]}" is_port
-        local -a extra=(); [[ "$dport" != "${E_TPORT[e]}" ]] && extra=(--dest-port "$dport")
-        cmd_tunnel add "$name" --port "$port" --endpoint "$ep" "${extra[@]}"
-    else
-        ask dest "Destination domain or IPv4" "" v_host
-        ask dport "Destination port" "" is_port
-        cmd_tunnel add "$name" --port "$port" --dest "$dest" --dest-port "$dport"
-    fi
+# _ask_server VAR DEFAULT : an enrolled foreign server, by name OR by its address
+# (domain/IPv4). Anything else is refused: the simple menu never creates NAT-only routes.
+_ask_server() {
+    local __v="$1" def="$2" a m
+    while true; do
+        ask a "Foreign server (name, domain or IP)" "$def" v_any
+        if m="$(endpoint_by_host "$a")" && [[ -n "$m" ]]; then
+            [[ "$m" != "$a" ]] && echo "  -> $a is foreign server '$m'."
+            printf -v "$__v" '%s' "$m"; return 0
+        fi
+        echo "  '$a' is not an enrolled foreign server (${E_NAME[*]:-none enrolled})."
+        echo "  Add it under Manage Foreign Servers. NAT-only forwarding to other hosts is under"
+        echo "  Advanced Settings -> Unmanaged forwarding."
+        [[ -t 0 ]] || return 1
+    done
 }
 
-# Every setting in one form; one coordinated change on both servers.
+menu_tunnel_add() {
+    load_all
+    (( ${#E_NAME[@]} )) || { echo "No foreign server enrolled yet. Add one under Manage Foreign Servers first"
+                             echo "(or use Advanced Settings -> Unmanaged forwarding for a NAT-only route)."; return 1; }
+    local name port ep dport
+    ask name "Tunnel name (a-z 0-9 _ -)" "" is_route_name
+    ask port "Incoming port on this server" "" is_port
+    _ask_server ep "${E_NAME[0]}" || return "$E_VALIDATION"
+    local e; e="$(endpoint_index "$ep")"
+    echo "  The dedicated tunnel sshd on '$ep' is configured to listen on the destination port"
+    echo "  automatically (checked, backed up, verified; rolled back on both servers on failure)."
+    ask dport "Destination port on $ep" "${E_TPORT[e]}" is_port
+    local -a extra=(); [[ "$dport" != "${E_TPORT[e]}" ]] && extra=(--dest-port "$dport")
+    cmd_tunnel add "$name" --port "$port" --endpoint "$ep" "${extra[@]}"
+}
+
+# Edit Tunnel: incoming port, foreign server, destination port - nothing else.
+# A managed tunnel stays managed; every save synchronises the foreign server from
+# its actual state (forced coordinated change) before the NAT rule is changed.
 menu_tunnel_edit() {
     local t="$1"; load_all
     local i; i="$(tunnel_index "$t")" || return 1
-    local host cport; read -r host cport < <(tunnel_dest "$i")
-    local cur_dest="$host"; [[ "${T_TARGET[i]}" == @* ]] && cur_dest="${T_TARGET[i]#@}"
-    echo "Press Enter to keep a value. Foreign servers: ${E_NAME[*]:-none}"
-    local port listen proto dest dport int new_ep=""
-    ask port "Incoming port" "${T_LPORT[i]}" is_port
-    ask dest "Destination (foreign server name, or domain/IPv4)" "$cur_dest" v_any
-    local -a args=()
-    if [[ "$dest" != "$cur_dest" ]]; then
-        if endpoint_index "$dest" >/dev/null 2>&1; then args+=(--endpoint "$dest"); new_ep="$dest"
-        elif v_host "$dest"; then args+=(--dest "$dest")
-        else echo "Not a foreign server name, domain or IPv4: $dest"; return "$E_VALIDATION"; fi
+    local host cport cur_ep=""
+    read -r host cport < <(tunnel_dest "$i")
+    if [[ "${T_TARGET[i]}" == @* ]]; then
+        cur_ep="${T_TARGET[i]#@}"
+    else
+        cur_ep="$(endpoint_by_host "${T_TARGET[i]}")"
+        if [[ -z "$cur_ep" ]]; then
+            echo "'$t' is an unmanaged NAT-only route to $host:$cport (no foreign server is configured for it)."
+            echo "Edit it under Advanced Settings -> Unmanaged forwarding."
+            return 0
+        fi
+        echo "'$t' forwards NAT-only to $host, which is foreign server '$cur_ep'."
+        echo "Saving makes it managed by '$cur_ep' again: its dedicated sshd is configured on the port."
     fi
+    echo "Press Enter to keep a value."
+    local port ep dport
+    ask port "Incoming port" "${T_LPORT[i]}" is_port
+    _ask_server ep "$cur_ep" || return "$E_VALIDATION"
     local dp_def="$cport"
-    if [[ -n "$new_ep" ]]; then local e2; e2="$(endpoint_index "$new_ep")"; dp_def="${E_TPORT[e2]}"; fi
-    ask dport "Destination port" "$dp_def" is_port
-    # Leaving a managed server for a plain destination always needs the port.
-    if [[ "$dport" != "$dp_def" ]] || [[ "${args[0]:-}" == --dest && "${T_TARGET[i]}" == @* ]]; then args+=(--dest-port "$dport"); fi
-    ask proto  "Protocol (tcp|udp|both)" "${T_PROTO[i]}" v_proto
-    ask listen "Listen address (* = all)" "${T_LADDR[i]}" v_listen_addr
-    ask int    "DNS check interval in seconds ('-' = default $(cfg_get DNS_INTERVAL))" "${T_INT[i]}" v_int_or_dash
+    if [[ "$ep" != "$cur_ep" ]]; then local e2; e2="$(endpoint_index "$ep")"; dp_def="${E_TPORT[e2]}"; fi
+    ask dport "Destination port on $ep" "$dp_def" is_port
+    local -a args=()
     [[ "$port" != "${T_LPORT[i]}" ]] && args+=(--port "$port")
-    [[ "$proto" != "${T_PROTO[i]}" ]] && args+=(--proto "$proto")
-    [[ "$listen" != "${T_LADDR[i]}" ]] && args+=(--listen "$listen")
-    [[ "$int" != "${T_INT[i]}" ]] && args+=(--dns-interval "$int")
-    (( ${#args[@]} )) || { note "Nothing changed."; return 0; }
-    # Destination port of a foreign port shared with other tunnels: move all, or only this one?
-    if [[ " ${args[*]} " == *" --dest-port "* && "${T_TARGET[i]}" == @* && -z "$new_ep" && "${args[0]}" != --dest ]]; then
-        local e users; e="$(endpoint_index "${T_TARGET[i]#@}")"; users="$(ep_port_users "$e" "$cport")"
+    [[ "$ep" != "${T_TARGET[i]#@}" || "${T_TARGET[i]}" != @* ]] && args+=(--endpoint "$ep")
+    args+=(--dest-port "$dport")      # always: the foreign server is synchronised and verified
+    # A foreign port shared with other tunnels: change it for all, or move only this one?
+    if [[ "${T_TARGET[i]}" == "@$ep" && "$dport" != "$cport" ]]; then
+        local e users; e="$(endpoint_index "$ep")"; users="$(ep_port_users "$e" "$cport")"
         if [[ "$users" == *" "* ]]; then
             echo "  Foreign port $cport is shared by: $users"
-            confirm "Move ALL of them to port $dport? (no = only '$t')" y || args+=(--only-this)
+            if confirm "Move ALL of them to port $dport? (no = only '$t')" y; then args+=(--shared); else args+=(--only-this); fi
         fi
     fi
     echo "Applying: ${args[*]}"
     cmd_tunnel edit "$t" "${args[@]}"
+}
+
+# --- Advanced: unmanaged NAT-only forwarding --------------------------------------------------
+_unmanaged_names() { local i; for ((i=0;i<${#T_NAME[@]};i++)); do [[ "${T_TARGET[i]}" == @* ]] || echo "${T_NAME[i]}"; done; }
+_pick_unmanaged() {
+    load_all >/dev/null 2>&1
+    local -a u; mapfile -t u < <(_unmanaged_names)
+    (( ${#u[@]} )) || { echo "No unmanaged routes."; return 1; }
+    local k i; for ((k=0;k<${#u[@]};k++)); do i="$(tunnel_index "${u[k]}")"; printf '  %2d) %-12s port %s -> %s:%s\n' $((k+1)) "${u[k]}" "${T_LPORT[i]}" "${T_TARGET[i]}" "${T_DPORT[i]}"; done
+    local n; read -r -p "Route number: " n
+    [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= ${#u[@]} )) || { echo "Invalid choice."; return 1; }
+    printf -v "$1" '%s' "${u[n-1]}"
+}
+_confirm_unmanaged_host() {   # warn when HOST is an enrolled foreign server
+    local m; m="$(endpoint_by_host "$1")" || return 0
+    [[ -n "$m" ]] || return 0
+    echo "  $1 is foreign server '$m'. A NAT-only route does NOT configure its tunnel sshd;"
+    echo "  use Manage Tunnels for a managed tunnel instead."
+    confirm "Create a NAT-only route to it anyway?" n
+}
+menu_unmanaged() {
+    local c t
+    while true; do
+        _choose c "Unmanaged forwarding (NAT only)" "List unmanaged routes" "Add unmanaged route" "Edit unmanaged route" "Delete unmanaged route"
+        case "$c" in
+            0) return ;;
+            1) _hdr "Unmanaged routes"; ( load_all; local n i; while read -r n; do [[ -n "$n" ]] || continue; i="$(tunnel_index "$n")"
+                   printf '  %-12s %s:%s/%s -> %s:%s (%s)\n' "$n" "${T_LADDR[i]}" "${T_LPORT[i]}" "${T_PROTO[i]}" "${T_TARGET[i]}" "${T_DPORT[i]}" "$([[ "${T_EN[i]}" == yes ]] && echo enabled || echo disabled)"
+                   done < <(_unmanaged_names) ); pause ;;
+            2) _hdr "Add unmanaged route"; echo "Only this server's NAT rule is created; no remote server is configured."; _run menu_unmanaged_add ;;
+            3) _hdr "Edit unmanaged route"; _pick_unmanaged t || { pause; continue; }; _run menu_unmanaged_edit "$t" ;;
+            4) _hdr "Delete unmanaged route"; _pick_unmanaged t && _run cmd_tunnel delete "$t" ;;
+        esac
+    done
+}
+menu_unmanaged_add() {
+    load_all
+    local name port dest dport proto listen
+    ask name "Route name (a-z 0-9 _ -)" "" is_route_name
+    ask port "Incoming port on this server" "" is_port
+    ask dest "Destination domain or IPv4" "" v_host
+    _confirm_unmanaged_host "$dest" || return 0
+    ask dport "Destination port" "" is_port
+    ask proto "Protocol (tcp|udp|both)" tcp v_proto
+    ask listen "Listen address (* = all)" "*" v_listen_addr
+    cmd_tunnel add "$name" --port "$port" --dest "$dest" --dest-port "$dport" --proto "$proto" --listen "$listen" --unmanaged
+}
+menu_unmanaged_edit() {
+    local t="$1"; load_all
+    local i; i="$(tunnel_index "$t")" || return 1
+    echo "Press Enter to keep a value. Only this server's NAT rule changes."
+    local port dest dport proto listen int
+    ask port   "Incoming port" "${T_LPORT[i]}" is_port
+    ask dest   "Destination domain or IPv4" "${T_TARGET[i]}" v_host
+    [[ "$dest" != "${T_TARGET[i]}" ]] && { _confirm_unmanaged_host "$dest" || return 0; }
+    ask dport  "Destination port" "${T_DPORT[i]}" is_port
+    ask proto  "Protocol (tcp|udp|both)" "${T_PROTO[i]}" v_proto
+    ask listen "Listen address (* = all)" "${T_LADDR[i]}" v_listen_addr
+    ask int    "DNS check interval in seconds ('-' = default $(cfg_get DNS_INTERVAL))" "${T_INT[i]}" v_int_or_dash
+    local -a args=()
+    [[ "$port" != "${T_LPORT[i]}" ]] && args+=(--port "$port")
+    [[ "$dest" != "${T_TARGET[i]}" ]] && args+=(--dest "$dest")
+    [[ "$dport" != "${T_DPORT[i]}" ]] && args+=(--dest-port "$dport")
+    [[ "$proto" != "${T_PROTO[i]}" ]] && args+=(--proto "$proto")
+    [[ "$listen" != "${T_LADDR[i]}" ]] && args+=(--listen "$listen")
+    [[ "$int" != "${T_INT[i]}" ]] && args+=(--dns-interval "$int")
+    (( ${#args[@]} )) || { note "Nothing changed."; return 0; }
+    cmd_tunnel edit "$t" "${args[@]}" --unmanaged
 }
 
 # --- 2. foreign servers ------------------------------------------------------------------------
@@ -350,7 +429,8 @@ menu_advanced() {
     local c
     while true; do
         _choose c "Advanced Settings" "DNS" "Firewall" "Security" "Authentication (tunnel service)" "Automatic recovery" \
-            "Resource monitoring" "Detailed logs" "Backup and restore" "Remote helper maintenance" "Application settings"
+            "Resource monitoring" "Detailed logs" "Backup and restore" "Remote helper maintenance" "Application settings" \
+            "Unmanaged forwarding (NAT only)"
         case "$c" in
             0) return ;;
             1) menu_dns ;;
@@ -363,6 +443,7 @@ menu_advanced() {
             8) menu_backup ;;
             9) menu_helpers ;;
             10) menu_settings ;;
+            11) menu_unmanaged ;;
         esac
     done
 }

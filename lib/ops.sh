@@ -361,7 +361,19 @@ _coord_txn() {
     for e in "${active[@]}"; do
         ip="$(_endpoint_ip "$e")"
         if [[ -n "${STOPPED[$e]:-}" ]]; then _step 5 "'${E_NAME[e]}' is stopped by the administrator: reachability not tested."; continue; fi
-        _step 5 "Verifying port(s) ${WANT[$e]// /, } on '${E_NAME[e]}' (${ip:-unresolved}) from this server..."
+        _step 5 "Verifying port(s) ${WANT[$e]// /, } on '${E_NAME[e]}': owned by sshm-tunnel.service, reachable from this server (${ip:-unresolved})..."
+        local vst lst; local -A VS=()
+        if ! vst="$(rssh "$e" status)"; then
+            log_error "Could not read the tunnel service status on '${E_NAME[e]}' after configuring it: ${SSHM_RSSH_ERR:-no answer}"
+            _coord_rollback; return
+        fi
+        kv_parse "$vst" VS; lst=",${VS[listening]:-},"
+        for p in ${WANT[$e]}; do
+            if [[ "$lst" != *",$p,"* ]]; then
+                log_error "Port $p on '${E_NAME[e]}' is not served by sshm-tunnel.service (it serves: ${VS[listening]:-nothing})."
+                _coord_rollback; return
+            fi
+        done
         for p in ${WANT[$e]}; do
             b="$(ssh_banner "${ip:-${E_HOST[e]}}" "$p" 6)"
             if [[ "$b" != SSH-* ]]; then
@@ -432,6 +444,24 @@ change_endpoint_port() {   # INDEX NEW_PORT
     done
     coordinated_commit endpoint-port "$name" || return
     log_info "Endpoint '$name' tunnel port changed $old -> $new; tunnels verified."
+}
+
+# Name of the enrolled foreign server whose address is HOST (its configured host name
+# or IPv4, or the IPv4 its host name resolves to). Prints nothing when none matches.
+endpoint_by_host() {
+    local h="${1,,}" e ip
+    [[ -n "$h" ]] || return 1
+    for ((e=0;e<${#E_NAME[@]};e++)); do
+        [[ "${E_HOST[e],,}" == "$h" || "${E_NAME[e]}" == "$h" ]] && { echo "${E_NAME[e]}"; return 0; }
+    done
+    if is_ipv4 "$h"; then
+        for ((e=0;e<${#E_NAME[@]};e++)); do
+            is_ipv4 "${E_HOST[e]}" && continue
+            ip="$(_endpoint_ip "$e")"
+            [[ "$ip" == "$h" ]] && { echo "${E_NAME[e]}"; return 0; }
+        done
+    fi
+    return 1
 }
 
 _endpoint_ip() {

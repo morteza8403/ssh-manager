@@ -226,7 +226,7 @@ remote_apply() {
         case "$rc" in
             4) why="the generated sshd configuration was rejected by 'sshd -t'" ;;
             6) why="the endpoint firewall could not be opened for the port(s)" ;;
-            7) why="the dedicated sshd did not come up on the port(s)" ;;
+            7) why="the dedicated sshd (sshm-tunnel.service) is not listening on the requested port(s)" ;;
             9) why="a port is already used by another service or is the administrative SSH port" ;;
             "$E_REMOTE") why="management connection failed" ;;
             *) why="exit $rc" ;;

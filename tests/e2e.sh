@@ -778,9 +778,16 @@ T_edit() {
     checknot "edit: invalid value refused" SMQ tunnel edit e1 --port 5622 --dest-port 99999
     check "edit: refused edit changed nothing" test "$before" == "$(cat "$LAB/ctl/etc/tunnels.conf")"
     checknot "edit: --endpoint together with --dest refused" SMQ tunnel edit e1 --endpoint foreign1 --dest 10.10.4.2
-    check "edit: managed -> plain destination (NAT only) in one operation" SMQ tunnel edit e1 --dest 10.10.4.2 --dest-port 80
+    local b4; b4="$(cat "$LAB/ctl/etc/tunnels.conf")"
+    checknot "edit: managed tunnel is never silently turned into a NAT-only route" SMQ tunnel edit e1 --dest 10.10.4.2 --dest-port 80
+    check "edit: refused detach changed nothing" test "$b4" == "$(cat "$LAB/ctl/etc/tunnels.conf")"
+    checknot "set: managed tunnel 'dest' to a non-enrolled host refused" SMQ tunnel set e1 dest 10.10.4.2
+    check "edit: the foreign server's own IP keeps the tunnel managed" SMQ tunnel edit e1 --dest 10.10.2.2 --dest-port 9622
+    check "edit: still managed, foreign1 serves 9622" bash -c "$(declare -f fl); grep -Eq '^e1 tcp \* 5621 @foreign1 9622 ' $LAB/ctl/etc/tunnels.conf && fl 9622"
+    checknot "add: --dest with an enrolled server's address refused (use --endpoint)" SMQ tunnel add e9 --port 5629 --dest 10.10.2.2 --dest-port 9622
+    check "edit: managed -> NAT-only only with explicit --unmanaged" SMQ tunnel edit e1 --dest 10.10.4.2 --dest-port 80 --unmanaged
     check "edit: plain destination reachable" CL bash -c "$(declare -f http_get); [[ \$(http_get 10.10.1.1 5621) == hello-from-web ]]"
-    check "edit: unused foreign port 9621 closed on the foreign server" bash -c "$(declare -f fl); ! fl 9621"
+    check "edit: unused foreign port 9622 closed on the foreign server" bash -c "$(declare -f fl); ! fl 9622"
     check "edit: plain -> managed again" SMQ tunnel edit e1 --endpoint foreign1
     check "edit: tunnel works through foreign1's tunnel port" fwd_ok 5621 10.10.4.2 80
     check "edit: delete e1" SMYQ tunnel delete e1
@@ -810,21 +817,121 @@ T_menu() {
     check "menu: Advanced Settings submenus reachable" bash -c "grep -q 'Advanced Settings' $LAB/menu2.out && grep -q 'Remote helper maintenance' $LAB/menu2.out"
     menu_in '4\n2\n0\n8\n' >"$LAB/menu2b.out" 2>&1
     check "menu: quick check uses no management connection (only optional tunnel probes)" bash -c "grep -q 'Forwarding rules' $LAB/menu2b.out && ! grep -q mgmt_ed25519 $LAB/ssh-calls.log"
-    menu_in '1\n2\nmt1\n5630\n2\n10.10.4.2\n80\n0\n8\n' >"$LAB/menu3.out" 2>&1
-    check "menu: add tunnel (plain destination)" grep -q '^mt1 tcp \* 5630 10.10.4.2 80 yes' "$LAB/ctl/etc/tunnels.conf"
-    check "menu: added tunnel forwards" CL bash -c "$(declare -f http_get); [[ \$(http_get 10.10.1.1 5630) == hello-from-web ]]"
-    menu_in "1\n3\n$(tnum mt1)\n5631\n\n\n\n\n\n0\n8\n" >"$LAB/menu4.out" 2>&1
-    check "menu: edit form changes only what was typed (port 5630 -> 5631)" grep -q '^mt1 tcp \* 5631 10.10.4.2 80 yes -' "$LAB/ctl/etc/tunnels.conf"
-    check "menu: edited tunnel forwards" CL bash -c "$(declare -f http_get); [[ \$(http_get 10.10.1.1 5631) == hello-from-web ]]"
+    # Manage Tunnels -> Add is managed-only: a non-enrolled host is refused there.
+    menu_in '1\n2\nmt0\n5629\n10.10.4.2\n0\n8\n' >"$LAB/menu3a.out" 2>&1
+    check "menu: Manage Tunnels add never creates a NAT-only route" bash -c "! grep -q '^mt0 ' $LAB/ctl/etc/tunnels.conf && grep -q 'Unmanaged forwarding' $LAB/menu3a.out"
+    # Unmanaged NAT-only forwarding lives under Advanced Settings -> 11.
+    menu_in '6\n11\n2\nmt1\n5630\n10.10.4.2\n80\n\n\n0\n0\n8\n' >"$LAB/menu3.out" 2>&1
+    check "menu: Advanced -> Unmanaged forwarding: add route" grep -q '^mt1 tcp \* 5630 10.10.4.2 80 yes' "$LAB/ctl/etc/tunnels.conf"
+    check "menu: added unmanaged route forwards" CL bash -c "$(declare -f http_get); [[ \$(http_get 10.10.1.1 5630) == hello-from-web ]]"
+    menu_in "1\n3\n$(tnum mt1)\n0\n8\n" >"$LAB/menu4a.out" 2>&1
+    check "menu: Edit Tunnel points unmanaged routes to Advanced Settings (nothing changed)" bash -c "grep -q 'Advanced Settings -> Unmanaged forwarding' $LAB/menu4a.out && grep -q '^mt1 tcp \* 5630 ' $LAB/ctl/etc/tunnels.conf"
+    local un; un="$(awk '!/^[[:space:]]*(#|$)/ && $5 !~ /^@/ {k++} $1=="mt1" {print k}' "$LAB/ctl/etc/tunnels.conf")"
+    menu_in "6\n11\n3\n$un\n5631\n\n\n\n\n\n0\n0\n8\n" >"$LAB/menu4.out" 2>&1
+    check "menu: unmanaged edit form changes only what was typed (port 5630 -> 5631)" grep -q '^mt1 tcp \* 5631 10.10.4.2 80 yes -' "$LAB/ctl/etc/tunnels.conf"
+    check "menu: edited unmanaged route forwards" CL bash -c "$(declare -f http_get); [[ \$(http_get 10.10.1.1 5631) == hello-from-web ]]"
     menu_in "1\n4\n$(tnum mt1)\n0\n8\n" >/dev/null 2>&1
     check "menu: disable tunnel" grep -q '^mt1 .* no -$' "$LAB/ctl/etc/tunnels.conf"
     menu_in "1\n4\n$(tnum mt1)\n0\n8\n" >/dev/null 2>&1
     check "menu: enable tunnel" grep -q '^mt1 .* yes -$' "$LAB/ctl/etc/tunnels.conf"
-    menu_in "1\n5\n$(tnum mt1)\ny\n0\n8\n" >"$LAB/menu6.out" 2>&1
-    check "menu: delete tunnel (after confirmation)" bash -c "! grep -q '^mt1 ' $LAB/ctl/etc/tunnels.conf"
+    menu_in "6\n11\n4\n$un\ny\n0\n0\n8\n" >"$LAB/menu6.out" 2>&1
+    check "menu: delete unmanaged route (after confirmation)" bash -c "! grep -q '^mt1 ' $LAB/ctl/etc/tunnels.conf"
     : >"$LAB/ssh-calls.log"
     menu_in '2\n4\n1\n0\n8\n' >"$LAB/menu5.out" 2>&1
     check "menu: foreign server connection test runs on request (SSH used only then)" bash -c "grep -qi 'foreign1' $LAB/menu5.out && test -s $LAB/ssh-calls.log"
+}
+
+# --- v2.1.1 regression: Edit Tunnel destination port through the REAL interactive menu --------
+mexpect_port() {   # mexpect_port NAME PORT : config, foreign sshd and NAT agree on PORT
+    local tp; tp="$(tport_of foreign1)"
+    local d; d="$(awk -v n="$1" '$1==n {print $6}' "$LAB/ctl/etc/tunnels.conf")"
+    [[ "$d" == "$2" || ( "$d" == "-" && "$tp" == "$2" ) ]] || return 1
+    grep -q "^$1 tcp \* [0-9]* @foreign1 " "$LAB/ctl/etc/tunnels.conf" && fl "$2" && nat_to "10.10.2.2:$2"
+}
+mexpect_two() { mexpect_port "$1" "$2" && mexpect_port "$3" "$4"; }
+medit() {   # medit NAME [PORT] [SERVER] [DPORT] [extra answers] : Manage Tunnels -> Edit Tunnel
+    menu_in "1\n3\n$(tnum "$1")\n${2:-}\n${3:-}\n${4:-}\n${5:-}0\n8\n"
+}
+T_menu_dport() {
+    check "dport: managed tunnel md1 (5640 -> foreign1:9640)" SMQ tunnel add md1 --port 5640 --endpoint foreign1 --dest-port 9640
+    local p out
+    # Repeated destination port changes through Edit Tunnel: every one reaches the foreign sshd.
+    for p in 9641 9642 9643 9641; do
+        medit md1 "" "" "$p" >"$LAB/md.out" 2>&1
+        check "dport menu: change to $p applied on foreign1 (sshm-tunnel listening) and NAT" mexpect_port md1 "$p"
+        check "dport menu: change to $p reported as configured and verified on the foreign server" grep -q "foreign server 'foreign1' configured and verified on port $p" "$LAB/md.out"
+        check "dport menu: tunnel works via $p" fwd_ok 5640 10.10.4.2 80
+    done
+    check "dport menu: obsolete foreign ports closed" bash -c "$(declare -f fl); ! fl 9640 && ! fl 9642 && ! fl 9643"
+    # The foreign server's IP typed in the server field: recognised, stays managed.
+    medit md1 "" 10.10.2.2 9644 >"$LAB/md.out" 2>&1
+    check "dport menu: IP 10.10.2.2 recognised as foreign server 'foreign1'" grep -q "10.10.2.2 is foreign server 'foreign1'" "$LAB/md.out"
+    check "dport menu: still managed, 9644 applied remotely" mexpect_port md1 9644
+    # A host that is not an enrolled foreign server: refused, nothing changed, no success.
+    local b4; b4="$(cat "$LAB/ctl/etc/tunnels.conf")"
+    medit md1 "" 10.10.4.2 >"$LAB/md.out" 2>&1
+    check "dport menu: non-enrolled host refused in Edit Tunnel" bash -c "grep -q 'not an enrolled foreign server' $LAB/md.out && ! grep -q 'updated' $LAB/md.out"
+    check "dport menu: refused edit changed nothing" test "$b4" == "$(cat "$LAB/ctl/etc/tunnels.conf")"
+    # Drift: the foreign server lost the port behind our back; saving the SAME port re-syncs it.
+    ip netns exec sm-foreign bash -c "grep -v '^EXTRA_PORTS=' /etc/sshm-endpoint/endpoint.conf | /usr/local/sbin/sshm-remote apply" >/dev/null 2>&1
+    check "dport drift: 9644 removed directly on the foreign server (simulated)" bash -c "$(declare -f fl); ! fl 9644"
+    medit md1 "" "" 9644 >"$LAB/md.out" 2>&1
+    check "dport drift: saving the unchanged port re-applies it on the foreign server" mexpect_port md1 9644
+    check "dport drift: tunnel works again" fwd_ok 5640 10.10.4.2 80
+    # Port occupied by another service on the foreign server: error shown, rolled back, no success.
+    ip netns exec sm-foreign python3 -c 'import socket,time;s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind(("0.0.0.0",9645));s.listen();time.sleep(120)' &
+    local busy=$!; sleep 0.5
+    b4="$(cat "$LAB/ctl/etc/tunnels.conf")"
+    medit md1 "" "" 9645 >"$LAB/md.out" 2>&1
+    kill "$busy" 2>/dev/null; wait "$busy" 2>/dev/null
+    check "dport busy: actual error shown" grep -q 'already used by another service' "$LAB/md.out"
+    check "dport busy: no success message" bash -c "! grep -q 'configured and verified' $LAB/md.out"
+    check "dport busy: configuration unchanged" test "$b4" == "$(cat "$LAB/ctl/etc/tunnels.conf")"
+    check "dport busy: rolled back, 9644 still served by sshm-tunnel" mexpect_port md1 9644
+    check "dport busy: tunnel still works" fwd_ok 5640 10.10.4.2 80
+    # Damage left by 2.1.0 (managed tunnel silently detached to NAT-only): doctor warns,
+    # Edit Tunnel re-attaches it and configures the foreign server.
+    sed -i 's/^md1 tcp \* 5640 @foreign1 9644 /md1 tcp * 5640 10.10.2.2 9646 /' "$LAB/ctl/etc/tunnels.conf"
+    SM reconcile >/dev/null 2>&1
+    SM doctor --local >"$LAB/md.out" 2>&1
+    check "dport legacy: doctor flags the NAT-only route to an enrolled foreign server" grep -q "Tunnel 'md1' is an unmanaged NAT-only route to foreign server 'foreign1'" "$LAB/md.out"
+    medit md1 "" "" 9646 >"$LAB/md.out" 2>&1
+    check "dport legacy: Edit Tunnel explains the re-attach" grep -q "managed by 'foreign1' again" "$LAB/md.out"
+    check "dport legacy: re-attached and 9646 configured on foreign1" mexpect_port md1 9646
+    check "dport legacy: tunnel works" fwd_ok 5640 10.10.4.2 80
+    # Controller reboot (kernel rules and run state gone), then change the port again.
+    ip netns exec sm-iran nft delete table ip ssh_manager; rm -rf "$LAB/ctl/run"
+    SM boot >/dev/null 2>&1
+    check "dport reboot(controller): forwarding restored" fwd_ok 5640 10.10.4.2 80
+    medit md1 "" "" 9647 >"$LAB/md.out" 2>&1
+    check "dport reboot(controller): next change applied remotely" mexpect_port md1 9647
+    # Foreign reboot (dedicated sshd gone until restarted), then change the port again.
+    local pid; for pid in $(ip netns pids sm-foreign); do    # only foreign1's dedicated sshd
+        grep -qa 'sshm-endpoint/sshd_config' "/proc/$pid/cmdline" 2>/dev/null && kill "$pid"; done; sleep 0.5
+    checknot "dport reboot(foreign): dedicated sshd down (simulated)" fl 9647
+    ip netns exec sm-foreign /usr/local/sbin/sshm-remote repair >/dev/null 2>&1
+    check "dport reboot(foreign): dedicated sshd back on 9647" bash -c "$(declare -f fl); fl 9647"
+    medit md1 "" "" 9648 >"$LAB/md.out" 2>&1
+    check "dport reboot(foreign): next change applied remotely" mexpect_port md1 9648
+    check "dport reboot(foreign): tunnel works" fwd_ok 5640 10.10.4.2 80
+    # Application upgrade (configuration preserved), then change the port again.
+    out="$(cat "$LAB/ctl/etc/tunnels.conf")"
+    I SSHM_ASSUME_YES=1 bash "$REPO/install.sh" --upgrade --no-deps --no-snapshot >/dev/null 2>&1
+    check "dport upgrade: tunnels preserved" test "$out" == "$(cat "$LAB/ctl/etc/tunnels.conf")"
+    medit md1 "" "" 9649 >"$LAB/md.out" 2>&1
+    check "dport upgrade: next change applied remotely" mexpect_port md1 9649
+    check "dport upgrade: tunnel works" fwd_ok 5640 10.10.4.2 80
+    # Shared foreign port: the menu asks; "no" moves only this tunnel, "yes" moves all.
+    check "dport shared: md2 shares 9649" SMQ tunnel add md2 --port 5641 --endpoint foreign1 --dest-port 9649
+    medit md1 "" "" 9650 "n\n" >"$LAB/md.out" 2>&1
+    check "dport shared: menu asked about the shared port" grep -q 'is shared by' "$LAB/md.out"
+    check "dport shared: 'no' moved only md1 (9650), md2 kept 9649" mexpect_two md1 9650 md2 9649
+    medit md1 "" "" 9649 >/dev/null 2>&1
+    medit md1 "" "" 9651 "y\n" >"$LAB/md.out" 2>&1
+    check "dport shared: 'yes' moved both to 9651" mexpect_two md1 9651 md2 9651
+    checknot "dport shared: old shared port 9649 closed" fl 9649
+    check "dport: delete md1" SMYQ tunnel delete md1
+    check "dport: delete md2" SMYQ tunnel delete md2
 }
 
 # --- automatic GitHub updates (local repository standing in for github.com) --------------------
@@ -1084,7 +1191,7 @@ T_units() {
 }
 
 ALL=(T_units T_install T_dataplane T_restrictions T_accounts T_mgmt_security T_multi T_changes T_dest_ports T_endpoint_firewall T_dns T_recovery T_concurrency
-     T_firewall_safety T_inputs T_backup T_audit T_edit T_menu T_helpers T_migration T_ghupdate T_update T_cli T_legacy T_uninstall T_interactive_install)
+     T_firewall_safety T_inputs T_backup T_audit T_edit T_menu T_menu_dport T_helpers T_migration T_ghupdate T_update T_cli T_legacy T_uninstall T_interactive_install)
 
 [[ "$(id -u)" -eq 0 ]] || { echo "run as root"; exit 2; }
 if [[ $# -gt 0 ]]; then SEL=("$@"); else SEL=("${ALL[@]}"); bash "$REPO/tests/topology.sh" up || exit 1; fi
