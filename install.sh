@@ -267,6 +267,17 @@ install_deps
 (( SNAPSHOT )) && snapshot_current
 install_files
 
+# 2.0.1: account restrictions are no longer managed; drop the obsolete keys
+# from the controller's per-endpoint settings (remote copies are migrated by
+# the endpoint helper on re-enrolment, or on the next coordinated change).
+drop_legacy_epc() {
+    local f; for f in "${SSHM_EPD:-$SSHM_ETC/endpoints.d}"/*.conf; do
+        [[ -f "$f" ]] && grep -Eq '^ALLOW_(GROUPS|USERS)=' "$f" && sed -i -E '/^ALLOW_(GROUPS|USERS)=/d' "$f"
+    done
+    return 0
+}
+drop_legacy_epc
+
 if (( UPGRADE )); then
     [[ -f "$SSHM_CONF" ]] && { "$SSHM_BIN" config validate >/dev/null && SSHM_RECONCILE_REASON=change "$SSHM_BIN" reconcile --no-probe; } \
         || warnp "Configuration validation/apply after upgrade reported problems: run 'ssh-manager doctor'."

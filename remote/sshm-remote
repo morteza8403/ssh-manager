@@ -21,7 +21,7 @@ set -f                       # no globbing of received data (re-enabled locally 
 umask 077
 export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-VERSION="2.1.0"
+VERSION="2.0.1"
 ETC=/etc/sshm-endpoint
 VAR=/var/lib/sshm-endpoint
 CONF="$ETC/endpoint.conf"
@@ -41,6 +41,8 @@ FW_TAG=sshm-endpoint
 FW_STATE="$VAR/firewall.state"
 FWD_LIST="$VAR/firewalld.ports"
 MAX_PORTS=15
+DESIRED="$VAR/desired"          # running | stopped (administrator intent, survives reboots)
+SESSION_PIDS="$VAR/session.pids" # non-systemd only: sessions of a stopped listener
 
 out()  { printf '%s\n' "$*"; }
 fail() { printf 'error: %s\n' "$1" >&2; exit "${2:-1}"; }
@@ -61,7 +63,6 @@ is_cidr()   { if [[ "$1" == */* ]]; then is_ipv4 "${1%/*}" && [[ "${1#*/}" =~ ^(
 is_domain() { [[ ${#1} -le 253 && "$1" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]]; }
 is_int()    { [[ "$1" =~ ^[0-9]{1,6}$ ]] && (( $1 >= $2 && $1 <= $3 )); }
 is_yesno()  { [[ "$1" == yes || "$1" == no ]]; }
-is_names()  { local s x; [[ -z "$1" ]] && return 0; IFS=, read -r -a s <<<"$1"; for x in "${s[@]}"; do [[ "$x" =~ ^[a-z_][a-z0-9_.-]{0,31}$ && "$x" != root ]] || return 1; done; }
 is_cidrs()  { local s x; [[ -z "$1" ]] && return 0; IFS=, read -r -a s <<<"$1"; (( ${#s[@]} <= 64 )) || return 1; for x in "${s[@]}"; do is_cidr "$x" || return 1; done; }
 is_permit() {
     local s x h p; [[ "$1" == any ]] && return 0; [[ -n "$1" ]] || return 1
@@ -78,7 +79,7 @@ is_fwmode() { [[ "$1" == auto || "$1" == no ]]; }
 is_backup_id() { [[ "$1" =~ ^[0-9]{8}-[0-9]{6}(-[0-9]{1,5})?$ ]]; }
 
 declare -A V=(
-    [PORT]=is_port [LISTEN]=is_listen [ALLOW_GROUPS]=is_names [ALLOW_USERS]=is_names
+    [PORT]=is_port [LISTEN]=is_listen [USE_PAM]=is_yesno
     [PASSWORD_AUTH]=is_yesno [SESSION_MODE]=is_mode [PERMIT_OPEN]=is_permit
     [ALLOWED_SOURCES]=is_cidrs [BLOCK_PRIVATE_EGRESS]=is_yesno [MAX_STARTUPS]=is_startups
     [CLIENT_ALIVE_INTERVAL]=is_alive [LOGIN_GRACE]=is_grace [MAX_AUTH_TRIES]=is_tries
@@ -92,7 +93,7 @@ is_tries()  { is_int "$1" 1 10; }
 is_sshlog() { [[ "$1" =~ ^(QUIET|FATAL|ERROR|INFO|VERBOSE)$ ]]; }
 
 declare -A C=(
-    [LISTEN]="*" [ALLOW_GROUPS]=sshtunnel [ALLOW_USERS]="" [PASSWORD_AUTH]=no [SESSION_MODE]=deny
+    [LISTEN]="*" [USE_PAM]=yes [PASSWORD_AUTH]=no [SESSION_MODE]=deny
     [PERMIT_OPEN]=any [ALLOWED_SOURCES]="" [BLOCK_PRIVATE_EGRESS]=yes [MAX_STARTUPS]=10:30:60
     [CLIENT_ALIVE_INTERVAL]=30 [LOGIN_GRACE]=30 [MAX_AUTH_TRIES]=3 [SSH_LOG_LEVEL]=INFO
     [EXTRA_PORTS]="" [FIREWALL]=auto
@@ -109,13 +110,16 @@ parse_conf() {
         [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
         [[ "$line" =~ ^([A-Z_]{1,32})=([A-Za-z0-9_.,:/*@-]{0,1024})$ ]] || fail "malformed configuration line $n" 2
         k="${BASH_REMATCH[1]}"; v="${BASH_REMATCH[2]}"
+        # Removed in 2.0.1: SSH Manager no longer restricts which accounts may
+        # tunnel. Old configurations are accepted and the keys dropped.
+        if [[ "$k" == ALLOW_GROUPS || "$k" == ALLOW_USERS ]]; then LEGACY_ACL=1; continue; fi
         [[ -n "${V[$k]:-}" ]] || fail "unknown setting $k" 2
         "${V[$k]}" "$v" || fail "invalid value for $k" 2
         C[$k]="$v"
     done
     [[ -n "${C[PORT]:-}" ]] || fail "PORT is required" 2
-    [[ -n "${C[ALLOW_GROUPS]}${C[ALLOW_USERS]}" ]] || fail "ALLOW_GROUPS or ALLOW_USERS must be set" 2
 }
+LEGACY_ACL=0
 
 load_current() { [[ -f "$CONF" ]] && parse_conf <"$CONF"; }
 
@@ -191,8 +195,12 @@ render_sshd() {   # render_sshd  (ports from C[PORT] + C[EXTRA_PORTS])
     cat <<EOF
 SyslogFacility AUTH
 LogLevel ${C[SSH_LOG_LEVEL]}
-# Lightweight: no PAM session stack, no per-login systemd user instances.
-UsePAM no
+# UsePAM yes (default): the operating system's own account policy decides, exactly
+# as for the system sshd (expiry, pam_nologin, pam_access, LDAP/SSSD accounts,
+# password checks). Like the system sshd it opens a PAM session per login.
+# UsePAM no: sshd checks /etc/shadow itself and refuses every account whose
+# password field starts with '!' (including key-only accounts made by useradd).
+UsePAM ${C[USE_PAM]}
 PermitRootLogin no
 DenyUsers root
 StrictModes yes
@@ -235,8 +243,8 @@ EOF
         echo "ForceCommand exec /bin/cat >/dev/null"
     fi
     echo "# No 'Subsystem' line: SFTP (and therefore modern scp) is unavailable."
-    [[ -n "${C[ALLOW_GROUPS]}" ]] && echo "AllowGroups ${C[ALLOW_GROUPS]//,/ }"
-    [[ -n "${C[ALLOW_USERS]}" ]] && echo "AllowUsers ${C[ALLOW_USERS]//,/ }"
+    # No AllowGroups/AllowUsers: any account the operating system accepts may
+    # tunnel (accounts are managed outside SSH Manager); root is always denied.
     if [[ -n "${C[ALLOWED_SOURCES]}" ]]; then
         local neg="" s
         IFS=, read -r -a s <<<"${C[ALLOWED_SOURCES]}"
@@ -287,19 +295,73 @@ EOF
 
 # Kernel-enforced (cgroup/BPF) egress policy for tunnel sessions: forwarded
 # connections may not reach loopback, private networks or this host itself.
+# systemd's IPAddressAllow= applies to BOTH directions and overrides the deny
+# list, so it must never carry an ingress allowlist as such: only the exact
+# private source addresses (/32) that must be able to connect IN are listed
+# (public sources are not denied and need no exception), plus local DNS stub
+# resolvers. A private network range would also open egress to that whole
+# range, so it is refused while BLOCK_PRIVATE_EGRESS=yes (see check_egress_sources).
+EGRESS_DENY_V4="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4"
+ip2int() { local a b c d; IFS=. read -r a b c d <<<"$1"; echo $(( (a<<24)|(b<<16)|(c<<8)|d )); }
+in_cidr() {   # IP CIDR
+    local ip="$1" net="${2%/*}" bits="${2#*/}"; [[ "$2" == */* ]] || bits=32
+    local m=$(( bits == 0 ? 0 : (0xFFFFFFFF << (32-bits)) & 0xFFFFFFFF ))
+    (( ($(ip2int "$ip") & m) == ($(ip2int "$net") & m) ))
+}
+in_denied() { local d; for d in $EGRESS_DENY_V4; do in_cidr "$1" "$d" && return 0; done; return 1; }
+# Ingress exceptions needed for ALLOWED_SOURCES (prints /32 hosts); fails on private ranges.
+egress_exceptions() {
+    local s x
+    [[ -n "${C[ALLOWED_SOURCES]}" ]] || return 0
+    IFS=, read -r -a s <<<"${C[ALLOWED_SOURCES]}"
+    for x in "${s[@]}"; do
+        if [[ "$x" == */* && "${x#*/}" != 32 ]]; then
+            in_denied "${x%/*}" && return 1      # private/local RANGE: would open egress to all of it
+            continue                              # public range: not denied, no exception needed
+        fi
+        in_denied "${x%/32}" && echo "${x%/32}"
+    done
+    return 0
+}
+check_egress_sources() {
+    [[ "${C[BLOCK_PRIVATE_EGRESS]}" == yes ]] || return 0
+    egress_exceptions >/dev/null || fail "ALLOWED_SOURCES contains a private/local network range; with BLOCK_PRIVATE_EGRESS=yes only single private addresses (/32) are accepted, because systemd's IPAddressAllow also permits egress to them" 2
+}
 render_egress() {
     [[ "${C[BLOCK_PRIVATE_EGRESS]}" == yes ]] || return 0
-    local deny="localhost link-local multicast 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 0.0.0.0/8 fc00::/7"
+    local deny="$EGRESS_DENY_V4 ::1/128 fe80::/10 fc00::/7 ff00::/8"
     local ip
-    for ip in $(local_ipv4s); do is_ipv4 "$ip" && deny+=" $ip"; done
+    for ip in $(local_ipv4s); do is_ipv4 "$ip" && ! in_denied "$ip" && deny+=" $ip"; done
     echo "IPAddressDeny=$deny"
-    local allow="" s r
-    if [[ -n "${C[ALLOWED_SOURCES]}" ]]; then IFS=, read -r -a s <<<"${C[ALLOWED_SOURCES]}"; allow="${s[*]}"; fi
-    # Local DNS stub resolvers (e.g. 127.0.0.53) so dynamic forwarding can resolve names.
+    local allow r
+    allow="$(egress_exceptions | sort -u | tr '\n' ' ')"
+    # Local DNS stub resolvers (e.g. 127.0.0.53, port 53 only in practice) so that sshd can
+    # resolve forwarding destinations by name.
     while read -r r; do is_ipv4 "$r" && [[ "$r" == 127.* ]] && allow+=" $r"; done \
         < <(awk '$1=="nameserver"{print $2}' /etc/resolv.conf 2>/dev/null)
-    [[ -n "${allow// /}" ]] && echo "IPAddressAllow=${allow# }"
+    allow="$(tr ' ' '\n' <<<"$allow" | grep . | sort -u | tr '\n' ' ')"
+    [[ -n "${allow// /}" ]] && echo "IPAddressAllow=${allow% }"
     return 0
+}
+
+# egress-check: prove that this kernel/systemd really enforces IPAddressDeny (cgroup
+# BPF): a transient unit with IPAddressDeny=localhost must fail to reach the local
+# admin sshd, while the same connection without the policy succeeds.
+v_egress_check() {
+    [[ -f "$CONF" ]] && load_current
+    has_systemd && command -v systemd-run >/dev/null 2>&1 || { out "egress_enforcement=unavailable reason=no-systemd"; return 0; }
+    [[ "${C[BLOCK_PRIVATE_EGRESS]}" == yes ]] || { out "egress_enforcement=disabled"; return 0; }
+    local deny ap; deny="$(systemctl show -p IPAddressDeny --value "$UNIT" 2>/dev/null)"
+    ap="$(admin_ports | head -n1)"
+    local probe="exec 3<>/dev/tcp/127.0.0.1/$ap"
+    if ! timeout 15 systemd-run --quiet --wait --collect -p User=nobody /bin/bash -c "$probe" >/dev/null 2>&1; then
+        out "egress_enforcement=unknown reason=baseline-connect-failed unit_policy=${deny:+set}"; return 1
+    fi
+    if timeout 15 systemd-run --quiet --wait --collect -p User=nobody -p IPAddressDeny=localhost /bin/bash -c "$probe" >/dev/null 2>&1; then
+        out "egress_enforcement=NOT-ENFORCED reason=kernel-or-systemd-lacks-cgroup-bpf unit_policy=${deny:+set}"; return 1
+    fi
+    [[ -n "$deny" ]] || { out "egress_enforcement=supported unit_policy=missing"; return 1; }
+    out "egress_enforcement=enforced unit_policy=set"
 }
 
 ensure_hostkeys() {
@@ -449,7 +511,88 @@ svc_start() {
 }
 svc_stop() {
     if has_systemd; then systemctl stop "$UNIT"
-    else local p; p="$(our_pid)" && kill "$p"; rm -f "$PIDFILE"; fi
+    else
+        local p; if p="$(our_pid)"; then
+            mkdir -p -m 0700 "$VAR"; descendants "$p" >>"$SESSION_PIDS"; kill "$p"
+        fi
+        rm -f "$PIDFILE"
+    fi
+}
+
+# --- administrator intent and session handling ---------------------------------------
+desired_state() { local d; d="$(cat "$DESIRED" 2>/dev/null)"; [[ "$d" == stopped ]] && echo stopped || echo running; }
+set_desired() { mkdir -p -m 0700 "$VAR"; echo "$1" >"$DESIRED"; }
+descendants() { local c; for c in $(ps -o pid= --ppid "$1" 2>/dev/null); do echo "$c"; descendants "$c"; done; }
+# Processes of tunnel sessions (everything of the service except its listener).
+session_pids() {
+    local main cg f; main="$(our_pid || true)"
+    {
+        if has_systemd; then
+            cg="$(systemctl show -p ControlGroup --value "$UNIT" 2>/dev/null)"
+            [[ -n "$cg" ]] || cg="/system.slice/$UNIT"
+            for f in "/sys/fs/cgroup$cg/cgroup.procs" "/sys/fs/cgroup/systemd$cg/cgroup.procs"; do
+                [[ -r "$f" ]] && { cat "$f"; break; }
+            done
+        else
+            [[ -n "$main" ]] && descendants "$main"
+            if [[ -f "$SESSION_PIDS" ]]; then
+                local p; while read -r p; do
+                    [[ "$p" =~ ^[0-9]+$ ]] && [[ "$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null)" == sshd* ]] && echo "$p"
+                done <"$SESSION_PIDS"
+            fi
+        fi
+    } | grep -E '^[0-9]+$' | grep -vx -- "${main:-none}" | sort -un
+}
+sessions_count() { session_pids | grep -c . || true; }
+terminate_sessions() {   # 0 = no tunnel session process is left
+    local -a p; local i
+    mapfile -t p < <(session_pids)
+    if (( ${#p[@]} )); then
+        kill -TERM "${p[@]}" 2>/dev/null
+        for ((i=0; i<15; i++)); do sleep 0.2; [[ -z "$(session_pids)" ]] && break; done
+        mapfile -t p < <(session_pids)
+        (( ${#p[@]} )) && { kill -KILL "${p[@]}" 2>/dev/null; sleep 0.3; }
+    fi
+    [[ -z "$(session_pids)" ]] || return 1
+    rm -f "$SESSION_PIDS"
+}
+
+# stop [drain|terminate]: intentional shutdown. The listener stops (no new tunnels),
+# the service is disabled and recorded as stopped so neither a reboot nor the
+# controller's automatic recovery starts it again. drain (default): established
+# tunnels continue until their clients disconnect. terminate: they are closed now.
+v_stop() {
+    local mode="${1:-drain}"; [[ "$mode" == drain || "$mode" == terminate ]] || fail "stop mode must be drain or terminate" 2
+    lock
+    set_desired stopped
+    if has_systemd; then systemctl disable --quiet "$UNIT" 2>/dev/null || true; fi
+    svc_stop || true
+    svc_active && fail "service did not stop" 7
+    local left; left="$(sessions_count)"
+    if [[ "$mode" == terminate ]]; then
+        terminate_sessions || fail "listener stopped, but some tunnel sessions could not be terminated" 7
+        log "tunnel service stopped by administrator; existing sessions terminated"
+        out "stopped mode=terminate sessions_left=0"
+    else
+        log "tunnel service stopped by administrator; $left session(s) draining"
+        out "stopped mode=drain sessions_left=$left"
+    fi
+}
+v_start() {
+    lock
+    [[ -f "$CONF" ]] || fail "not configured" 4
+    load_current
+    set_desired running
+    svc_start && wait_all || fail "start failed" 7
+    rm -f "$SESSION_PIDS"
+    out "started ports=$(ports_csv)"
+}
+v_drop_sessions() {
+    lock
+    local n; n="$(sessions_count)"
+    terminate_sessions || fail "some tunnel sessions could not be terminated" 7
+    log "administrator terminated $n tunnel session process(es)"
+    out "terminated=$n listener=$(svc_active && echo running || echo stopped)"
 }
 svc_reload() {
     "$SSHD" -t -f "$SSHD_CONF" || return 1
@@ -500,11 +643,19 @@ install_files() {   # install_files STAGED_SSHD STAGED_CONF STAGED_UNIT
 do_restore() {   # do_restore ID
     local d="$BACKUPS/$1"
     [[ -d "$d" && -f "$d/endpoint.conf" ]] || fail "backup $1 not found" 2
-    reset_conf; parse_conf <"$d/endpoint.conf"
-    local sshd_src="$d/sshd_config"
-    "$SSHD" -t -f "$sshd_src" >/dev/null 2>&1 || fail "backup $1 contains an invalid sshd configuration" 4
-    install -m 0600 "$d/endpoint.conf" "$CONF"
+    LEGACY_ACL=0; reset_conf; parse_conf <"$d/endpoint.conf"
+    local sshd_src="$d/sshd_config" conf_src="$d/endpoint.conf" tmpd=""
+    if (( LEGACY_ACL )) || grep -Eq '^[[:space:]]*(AllowGroups|AllowUsers)[[:space:]]' "$sshd_src"; then
+        # Backup from before 2.0.1: restore its settings without the obsolete
+        # account restrictions (re-rendered instead of copied).
+        tmpd="$(mktemp -d)"; render_sshd >"$tmpd/sshd_config"
+        local k; for k in "${!V[@]}"; do printf '%s=%s\n' "$k" "${C[$k]}"; done | sort >"$tmpd/endpoint.conf"
+        sshd_src="$tmpd/sshd_config"; conf_src="$tmpd/endpoint.conf"
+    fi
+    "$SSHD" -t -f "$sshd_src" >/dev/null 2>&1 || { [[ -n "$tmpd" ]] && rm -rf -- "$tmpd"; fail "backup $1 contains an invalid sshd configuration" 4; }
+    install -m 0600 "$conf_src" "$CONF"
     install -m 0644 "$sshd_src" "$SSHD_CONF"
+    [[ -n "$tmpd" ]] && rm -rf -- "$tmpd"
     if has_systemd && [[ -f "$d/unit" ]] && ! cmp -s "$d/unit" "$UNIT_FILE"; then
         install -m 0644 "$d/unit" "$UNIT_FILE"; systemctl daemon-reload
     fi
@@ -525,6 +676,7 @@ v_apply() {   # apply [EXTRA_PORT]  (settings on stdin: PORT, EXTRA_PORTS, servi
     if [[ -n "$extra" ]]; then C[EXTRA_PORTS]="${C[EXTRA_PORTS]:+${C[EXTRA_PORTS]},}$extra"; fi
     local -a ports; read -r -a ports <<<"$(all_ports)"
     (( ${#ports[@]} <= MAX_PORTS )) || fail "too many ports (max $MAX_PORTS)" 2
+    check_egress_sources
     local p ap
     command -v "$SSHD" >/dev/null 2>&1 || [[ -x "$SSHD" ]] || fail "OpenSSH server (sshd) is not installed; run 'deps'" 5
     for ap in $(admin_ports); do
@@ -556,6 +708,12 @@ v_apply() {   # apply [EXTRA_PORT]  (settings on stdin: PORT, EXTRA_PORTS, servi
         fail "firewall rules for port(s) ${ports[*]} could not be applied; previous configuration restored (backup $bid)" 6
     fi
     local okk=1
+    if [[ "$(desired_state)" == stopped ]] && ! svc_active; then
+        apply_source_filter "$(ports_csv)"
+        log "applied configuration while stopped by administrator: ports=$(ports_csv)"
+        out "applied port=${C[PORT]} ports=$(ports_csv) firewall=$FW_RESULT backup=$bid service=stopped-by-admin"
+        return 0
+    fi
     if svc_active; then svc_reload || okk=0; else svc_start || okk=0; fi
     if (( okk )); then wait_ports "${ports[@]}" || okk=0; fi
     if (( ! okk )); then
@@ -584,6 +742,24 @@ v_deconfigure() {
     out "deconfigured"
 }
 
+# Remove obsolete account restrictions (AllowGroups/AllowUsers, written by
+# releases before 2.0.1) from a deployed configuration. Re-applies the current
+# settings through the normal validated apply path (backup, sshd -t, reload,
+# automatic restore on failure). Idempotent; run by bootstrap on re-enrolment.
+legacy_acl_present() {
+    { [[ -f "$SSHD_CONF" ]] && grep -Eq '^[[:space:]]*(AllowGroups|AllowUsers)[[:space:]]' "$SSHD_CONF"; } ||
+    { [[ -f "$CONF" ]] && grep -Eq '^ALLOW_(GROUPS|USERS)=' "$CONF"; }
+}
+v_migrate() {
+    [[ -f "$CONF" ]] || { out "migrate=not-configured"; return 0; }
+    legacy_acl_present || { out "migrate=none"; return 0; }
+    local cur; cur="$(grep -Ev '^ALLOW_(GROUPS|USERS)=' "$CONF")"
+    log "migrating: removing obsolete AllowGroups/AllowUsers restrictions"
+    v_apply <<<"$cur" >/dev/null
+    legacy_acl_present && fail "migration did not remove the obsolete restrictions" 4
+    out "migrate=done"
+}
+
 v_status() {
     local state="inactive" pid ports
     if has_systemd; then state="$(systemctl is-active "$UNIT" 2>/dev/null)"; [[ -n "$state" ]] || state=unknown
@@ -606,14 +782,11 @@ v_status() {
         out "restarts=$(systemctl show -p NRestarts --value "$UNIT" 2>/dev/null)"
     fi
     out "sessions=$(sessions_count)"
+    out "desired=$(desired_state)"
+    out "legacy_acl=$(legacy_acl_present && echo yes || echo no)"
     out "admin_ports=$(admin_ports | paste -sd, -)"
 }
 
-sessions_count() {
-    local pid; pid="$(our_pid)" || { echo 0; return; }
-    # Each authenticated connection has a privileged monitor child of our listener.
-    local c; c="$(ps -o pid= --ppid "$pid" 2>/dev/null | wc -l)"; echo "${c// /}"
-}
 
 v_info() {
     out "helper_version=$VERSION"
@@ -665,6 +838,8 @@ v_resources() {
 v_repair() {
     lock
     [[ -f "$CONF" ]] || fail "endpoint is not configured" 4
+    # Never undo an intentional stop.
+    if [[ "$(desired_state)" == stopped ]]; then out "stopped-by-admin"; return 0; fi
     load_current
     local -a ports; read -r -a ports <<<"$(all_ports)"
     fw_sync "$(ports_csv)" || log "repair: firewall openings could not be applied"
@@ -679,10 +854,12 @@ v_repair() {
 
 v_uninstall() {
     lock
+    set_desired stopped
     if has_systemd; then
         systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
         rm -f "$UNIT_FILE"; systemctl daemon-reload
     else svc_stop >/dev/null 2>&1 || true; fi
+    terminate_sessions || log "uninstall: some tunnel session processes could not be terminated"
     command -v nft >/dev/null && nft delete table inet "$NFT_TABLE" >/dev/null 2>&1
     fw_clear
     local muser=""
@@ -711,14 +888,18 @@ v_deps() {
     out "sshd=installed"
 }
 
-v_ensure_group() {
-    local g="${1:-}"; [[ "$g" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || fail "invalid group name" 2
-    if getent group "$g" >/dev/null; then out "exists"; else groupadd --system "$g" && { log "created group $g"; out "created"; }; fi
+
+# Settings stored in a backup (validated; no secrets are kept in endpoint.conf).
+v_backup_info() {
+    is_backup_id "${1:-}" || fail "invalid backup id" 2
+    local d="$BACKUPS/$1"; [[ -f "$d/endpoint.conf" ]] || fail "backup $1 not found" 2
+    reset_conf; parse_conf <"$d/endpoint.conf"
+    local k; for k in "${!V[@]}"; do printf '%s=%s\n' "$k" "${C[$k]}"; done | sort
 }
 
 v_list_backups() { ls -1 "$BACKUPS" 2>/dev/null | while read -r b; do is_backup_id "$b" && echo "$b"; done | sort -r; }
 
-usage() { out "verbs: version info status port-check PORT apply [EXTRA_PORT] deconfigure start stop restart reload logs [N] backup list-backups restore ID rollback repair resources deps ensure-group NAME fw-up fw-status uninstall"; }
+usage() { out "verbs: version info status port-check PORT apply [EXTRA_PORT] deconfigure start stop [drain|terminate] drop-sessions restart reload logs [N] backup list-backups backup-info ID restore ID rollback repair resources deps migrate fw-up fw-status hostkeys egress-check uninstall"; }
 
 # fw-up: called by the unit's ExecStartPre (no lock: apply may hold it while starting the unit).
 v_fw_up() {
@@ -744,19 +925,24 @@ case "$verb" in
     deconfigure)  v_deconfigure ;;
     fw-up)        v_fw_up ;;
     fw-status)    out "firewall=$(cat "$FW_STATE" 2>/dev/null || echo none)" ;;
-    start)        lock; [[ -f "$CONF" ]] || fail "not configured" 4; load_current; svc_start && wait_all && out started || fail "start failed" 7 ;;
-    stop)         lock; svc_stop; out stopped ;;
-    restart)      lock; [[ -f "$CONF" ]] || fail "not configured" 4; load_current; svc_restart && wait_all && out restarted || fail "restart failed" 7 ;;
-    reload)       lock; svc_reload && out reloaded || fail "reload failed" 7 ;;
+    egress-check) v_egress_check ;;
+    hostkeys)     set +f; for f in "$HOSTKEYS"/ssh_host_*_key.pub; do [[ -f "$f" ]] && cut -d' ' -f1,2 "$f"; done; set -f ;;
+    start)        v_start ;;
+    stop)         v_stop "${ARGS[1]:-drain}" ;;
+    drop-sessions) v_drop_sessions ;;
+    restart)      lock; [[ -f "$CONF" ]] || fail "not configured" 4; load_current; set_desired running
+                  svc_restart && wait_all && out "restarted (listener restarted, established sessions kept)" || fail "restart failed" 7 ;;
+    reload)       lock; svc_active || fail "service is not running" 7; svc_reload && out "reloaded (sessions kept)" || fail "reload failed" 7 ;;
     logs)         v_logs "${ARGS[1]:-50}" ;;
     backup)       lock; do_backup ;;
     list-backups) v_list_backups ;;
+    backup-info)  v_backup_info "${ARGS[1]:-}" ;;
     restore)      lock; is_backup_id "${ARGS[1]:-}" || fail "invalid backup id" 2; do_restore "${ARGS[1]}" ;;
     rollback)     lock; b="$(v_list_backups | head -n1)"; [[ -n "$b" ]] || fail "no backup available" 2; do_restore "$b" ;;
     repair)       v_repair ;;
     resources)    v_resources ;;
     deps)         v_deps ;;
-    ensure-group) v_ensure_group "${ARGS[1]:-}" ;;
+    migrate)      v_migrate ;;
     uninstall)    v_uninstall ;;
     ""|help)      usage ;;
     *)            fail "unknown verb" 2 ;;

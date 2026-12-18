@@ -1,8 +1,80 @@
 # Changelog
 
-## 2.1.0: automatic remote destination port configuration
+## 2.0.1: production-readiness release
 
-### Changed
+This release contains the production-readiness audit, compatibility with externally
+managed accounts and automatic remote destination port configuration. Endpoints
+enrolled with 2.0.0 must be re-enrolled once from the controller
+(`ssh-manager endpoint enroll NAME`): this upgrades the helper and migrates its
+configuration. `doctor` lists the endpoints that still need it.
+
+### Accounts are managed outside SSH Manager
+* **Removed** `AllowGroups`/`AllowUsers` from the dedicated sshd, the automatic creation of
+  the `sshtunnel` group, the `ALLOW_GROUPS`/`ALLOW_USERS` settings, the helper verb
+  `ensure-group` and the related menu text. Any account the operating system accepts
+  (existing or newly created, in no special group) can tunnel with its own key or
+  password. SSH Manager never creates, changes or deletes accounts or groups.
+* New `USE_PAM` setting, default `yes`: the system PAM account policy applies (expiry,
+  `pam_nologin`, `pam_access`, LDAP/SSSD), the same as for the system sshd. With the old
+  `UsePAM no`, sshd refused key-only accounts created by `useradd` (password field `!`).
+  `USE_PAM=no` remains available.
+* Root login, tunnelling-only access and the refusal of shells, commands, PTY, SFTP and
+  SCP are unchanged.
+* **Migration:** the helper accepts and drops the obsolete keys; its `migrate` verb is run
+  by re-enrolment and re-applies the configuration without the restrictions (validated,
+  reloaded, sessions kept). Restoring a pre-2.0.1 remote backup re-renders it without
+  them. The controller drops the keys from its per-endpoint files on upgrade.
+
+### Fixed (audit)
+* **Intentional stops are persistent.** `endpoint stop` records the desired state on both
+  servers and disables the unit. Automatic recovery (`reconcile`, helper `repair`) never
+  restarts an intentionally stopped service, also after a reboot. New service
+  semantics: `stop --drain` (default; established tunnels continue), `stop --terminate`
+  (closes them), `drop-sessions`, and `reload`/`restart` that keep sessions.
+* **Host-key pinning.** With `--fingerprint`, only the matching key is pinned; other
+  scanned keys are discarded. `--yes` no longer accepts an unverified host key: without
+  a fingerprint the operation is refused (installer, `endpoint add`, `repin`,
+  `set-host`, `set-admin-port`).
+* **Egress policy.** `ALLOWED_SOURCES` no longer adds public addresses or private ranges
+  to `IPAddressAllow=` (which also allows egress). Only single private sources are
+  added, and private ranges are refused while `BLOCK_PRIVATE_EGRESS=yes`. `doctor`
+  verifies actual cgroup/BPF enforcement on the endpoint (`sshm-remote egress-check`).
+* **Coordinated backup and restore.** `backup create` also backs up every endpoint and
+  records the remote IDs. `backup restore` re-applies every endpoint through the
+  coordinated transaction. `endpoint restore` updates the controller (endpoint port,
+  settings, NAT) to match the restored foreign configuration, and refuses backups that
+  no longer cover the endpoint's tunnels.
+* **Lock contention on stop.** `ssh-manager stop` no longer holds the lock while systemd
+  runs `ExecStop` (which needs it). `ExecStop` waits at most 10 s, then cleans up anyway.
+  `restart` no longer stops and starts through nested locks.
+* **Diagnostics** distinguish `tcp`, `banner`, `auth` and `tunnel`. A banner alone is
+  "not verified", never success. Optional probe credentials (`PROBE_USER`, `PROBE_KEY`,
+  `PROBE_TARGET`) enable authenticated end-to-end tests; tunnel host keys are pinned.
+* **Firewall integrity** checks rule expressions and verdicts (DNAT targets, masquerade,
+  accept, no foreign verdicts) and a canonical digest, not just comments. Tampering
+  behind an intact comment is detected and repaired.
+* **Transactional management changes.** `endpoint set-host`, `set-admin-port` and
+  `set-user` verify the new management connection (pinned key, helper version) before
+  saving, and restore the old settings and keys on failure.
+* **Exit codes.** New code `12` when an automatic rollback is incomplete. A failed
+  endpoint purge aborts the removal (`11`) instead of reporting success; uninstall
+  returns `11` if a purge failed (use `--force` to continue anyway). `start` without
+  systemd checks the result.
+* **No obsolete exposed ports.** A port removed while the endpoint was unreachable is
+  recorded (`pending_sync`), reported by `doctor` and closed automatically by the timer
+  once the endpoint is reachable. A setting changed with `endpoint set` is applied
+  immediately when the endpoint is deployed.
+* The management ControlMaster is closed after enrolment.
+* **Unknown endpoint names fell through to the first endpoint.** `ep_idx` failed inside a
+  command substitution, so the error only ended a subshell, and for example
+  `endpoint remove NOSUCH --purge` uninstalled the first enrolled endpoint. Every endpoint
+  subcommand now stops with exit 2. `rssh` also refuses invalid endpoint references.
+* Removing an endpoint no longer deletes the pinned host key while another endpoint uses
+  the same host and admin port.
+
+### Automatic remote destination port configuration
+
+#### Changed
 * **A managed destination port is never a local NAT-only change.** Adding a managed
   tunnel with its own foreign port, editing a tunnel's destination port, endpoint or
   destination, deleting a tunnel, changing an endpoint's tunnel port, deploying a new
@@ -17,12 +89,12 @@
   with a choice of changing the shared port or moving one tunnel (`--only-this`).
 * `endpoint add` deploys the tunnel service after enrolment (`--no-deploy` to skip).
 * A port-removal-only change still works while the foreign server is unreachable; it is
-  re-synchronised later with `endpoint configure`.
+  re-synchronised automatically (see above).
 * The `ALLOWED_SOURCES` setting can no longer lock out the controller: verification fails
   and the change is rolled back.
 
-### Added
-* Endpoint helper 2.1.0 (re-enrol endpoints once to upgrade):
+#### Added
+* Endpoint helper 2.0.1:
   * multiple ports (`EXTRA_PORTS`);
   * application-owned firewall openings (`FIREWALL=auto|no`): chain `SSHM-EP-IN` placed
     before catch-all drops, or firewalld runtime ports, re-created at service start;
@@ -32,8 +104,16 @@
   connection failures, endpoint firewall success and failure, and coordinated rollback
   after verification failure and after a local NAT failure.
 
-### Fixed
+#### Fixed
 * Helper error messages from a failed remote apply are now shown on the controller.
+
+### Tests
+* New regression tests for every item above (accounts, desired state, drain/terminate,
+  host-key pinning, egress rendering, coordinated backup/restore, probe levels, firewall
+  tampering, transactional management changes, exit codes, pending re-sync).
+* `tests/vm-integration.sh`: integration phases for real VMs with systemd as PID 1
+  (reboots, timers, recovery, cgroup/BPF enforcement, password enrolment, UFW and
+  firewalld, stop timing). Not run by `run-all.sh`.
 
 ## 2.0.0: centralized SSH Manager
 

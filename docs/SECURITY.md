@@ -17,12 +17,20 @@ Priorities, in order: stable tunnelling, secure remote management, no lock-outs.
   is typed into OpenSSH's own prompt and is **never stored or logged**. Alternatively,
   the administrator's existing key is used with `--boot-key`. Sudo prompts appear on a
   TTY when needed.
-* **Host keys are pinned before any credential is sent.** `ssh-keyscan` fingerprints
-  are shown for confirmation, or compared with `--fingerprint SHA256:…`. They are then
-  stored in a dedicated `known_hosts` file. After that, every connection uses
-  `StrictHostKeyChecking=yes` with `UpdateHostKeys=no`. If a host key changes, the
-  operation stops with a `SECURITY:` message. Only an explicit `endpoint repin` (with a
-  warning) accepts a new key.
+* **Host keys are pinned before any credential is sent.** With `--fingerprint SHA256:…`
+  only the scanned key(s) with exactly that fingerprint are pinned; other keys the
+  server offers are discarded, and if none matches nothing is pinned. Without a
+  fingerprint, every offered key is shown and must be accepted by typing `yes` on a
+  terminal. `--yes` (`SSHM_ASSUME_YES`) **never** accepts an unverified host key: without
+  a fingerprint the operation is refused. Keys go to a dedicated `known_hosts` file.
+  After that every connection uses `StrictHostKeyChecking=yes` with `UpdateHostKeys=no`.
+  A changed host key stops the operation with a `SECURITY:` message. Only an explicit
+  `endpoint repin` accepts a new key, under the same rules.
+* **Changing the management address is transactional.** `endpoint set-host`,
+  `set-admin-port` and `set-user` pin the new host key (rules above), connect with the
+  management key over the new settings and check the helper version before anything is
+  saved. On failure the old settings and pinned keys are restored. The pinned key of the
+  old address is removed only after the change is committed.
 * **Dedicated key, restricted on the endpoint:**
   ```
   restrict,command="sudo -n /usr/local/sbin/sshm-remote \"$SSH_ORIGINAL_COMMAND\"" ssh-ed25519 AAAA… ssh-manager-mgmt
@@ -44,7 +52,9 @@ Priorities, in order: stable tunnelling, secure remote management, no lock-outs.
   never uses `RuntimeDirectory=sshd`, because stopping it would then delete `/run/sshd`,
   which the admin sshd needs. Auto-repair only touches `sshm-tunnel.service`.
 * **Upgrading the helper requires re-enrolment** through the administrator's
-  credentials. The management key itself cannot replace the helper's code.
+  credentials. The management key itself cannot replace the helper's code. (This is why
+  the 2.0.1 migration that removes the old account restrictions runs during
+  `endpoint enroll`: it keeps the management key from gaining code-replacement power.)
 
 ## Data plane (tunnel endpoint)
 
@@ -58,10 +68,20 @@ Restrictions are enforced by native OpenSSH directives, not by a restricted shel
 | Reverse forwarding | `AllowTcpForwarding local`, `PermitListen none`, `GatewayPorts no` |
 | Agent / X11 / tun / unix sockets | `AllowAgentForwarding no`, `X11Forwarding no`, `PermitTunnel no`, `AllowStreamLocalForwarding no` |
 | Root login | `PermitRootLogin no`, `DenyUsers root` |
-| Unauthorized accounts | `AllowGroups` / `AllowUsers` (default group `sshtunnel`) |
-| Password guessing | public key only by default, `MaxAuthTries 3`, `MaxStartups 10:30:60`, `LoginGraceTime 30` |
-| Access to local or private services | `IPAddressDeny=` on the unit (cgroup BPF, enforced by the kernel): loopback, link-local, multicast, RFC 1918, CGNAT, `fc00::/7` and the host's own addresses. Local DNS stubs (`127.0.0.53`) stay allowed so `-D` can resolve names. Optionally `PERMIT_OPEN` (destination allow-list, for example `*:443`) |
+| Which accounts may log in | Decided by the operating system and the external account system, not by SSH Manager (no `AllowGroups`/`AllowUsers`). With `UsePAM yes` (default) the system PAM account stack applies (expiry, `pam_nologin`, `pam_access`, LDAP/SSSD); with `USE_PAM=no` sshd applies its own shadow checks (locked `!`, expiry). |
+| Password guessing | public key only by default (`PASSWORD_AUTH=yes` to allow passwords), `MaxAuthTries 3`, `MaxStartups 10:30:60`, `LoginGraceTime 30` |
+| Access to local or private services | `IPAddressDeny=` on the unit (cgroup BPF, enforced by the kernel): loopback, link-local, multicast, RFC 1918, CGNAT, `fc00::/7` and the host's own public addresses. Local DNS stubs (`127.0.0.53`) stay allowed so `-D` can resolve names. Optionally `PERMIT_OPEN` (destination allow-list, for example `*:443`) |
 | Unauthorized source addresses | optional `ALLOWED_SOURCES`: sshd `Match Address` denies everyone else, plus a kernel drop in the `inet sshm_endpoint` table |
+
+**Ingress allow-lists never widen egress.** systemd's `IPAddressAllow=` applies to both
+directions and overrides `IPAddressDeny=`. So `ALLOWED_SOURCES` entries are added to it only
+when they fall inside a denied range, and only as single addresses (`/32`). Public sources
+need no exception and are never added. With `BLOCK_PRIVATE_EGRESS=yes`, a private
+*range* in `ALLOWED_SOURCES` is refused, because it would open egress to the whole range.
+The side effect of a private `/32` source is that a tunnel can reach that one address;
+`doctor` checks that the policy is actually enforced. It runs a transient unit with
+`IPAddressDeny=localhost` (`sshm-remote egress-check`) and reports `NOT ENFORCED` when the
+kernel or systemd lacks cgroup BPF.
 | `~/.ssh/rc`, environment injection | `PermitUserRC no`, `PermitUserEnvironment no` |
 
 `SESSION_MODE=hold` is for clients that insist on opening a session channel. It allows
@@ -70,8 +90,11 @@ is never executed, and the session ends at channel EOF. Note that this mode runs
 ForceCommand through the account's login shell; accounts whose shell is `nologin`
 should stay in `deny` mode.
 
-`UsePAM no` keeps the endpoint light: no PAM session stack and no systemd user instance
-per login. With `UsePAM no`, sshd checks account locking and expiry from `/etc/shadow`.
+`UsePAM yes` (default since 2.0.1) applies the same account policy as the system sshd. Like
+the system sshd, it opens a PAM session per login (on systemd hosts `pam_systemd` registers
+a logind session). `USE_PAM=no` avoids that overhead, but then sshd refuses every account
+whose shadow password field starts with `!`, which includes key-only accounts created by
+`useradd`.
 
 ## Controller-side safety
 
@@ -106,7 +129,20 @@ per login. With `UsePAM no`, sshd checks account locking and expiry from `/etc/s
 * **Concurrency.** One global `flock`. Mutating commands take it *before* reading
   configuration, which prevents lost updates; this is tested with 12 parallel
   operations. The lock descriptor is closed for long-lived children such as the ssh
-  ControlMaster.
+  ControlMaster. `ssh-manager stop` records the desired state, then calls
+  `systemctl stop` **without** holding the lock (the unit's `ExecStop` needs it), and
+  removes the rules under the lock afterwards. `ExecStop` waits at most 10 s for the lock
+  and removes the rules anyway, so stop and shutdown can never deadlock.
+* **Firewall integrity** is checked on the rule expressions, not on comments. For each
+  tunnel the live table must contain exactly the expected DNAT target in both NAT chains,
+  plus the masquerade and accept expressions. Our table must hold no `drop`, `reject`,
+  `redirect`, `queue`, `jump` or `goto`. A digest of the canonical rule text (counters
+  and handles removed) must match the one recorded at the last verified apply. Any other
+  difference is logged as "modified outside SSH Manager" and repaired.
+* **Exit codes are truthful.** A required step that fails gives a non-zero exit. If an
+  automatic rollback itself fails, the exit code is `12` and the output names the server
+  that needs a manual check. A failed endpoint purge aborts the removal (`11`) unless
+  `--force` is given.
 * **Updates are never downloaded automatically.**
   * `update` accepts a local directory that has a valid `SHA256SUMS`, or a tarball
     together with the expected `--sha256`.
@@ -123,6 +159,7 @@ per login. With `UsePAM no`, sshd checks account locking and expiry from `/etc/s
 * `IPAddressDeny=` needs systemd with cgroup/BPF support. This is the default on
   Ubuntu 20.04+ and Debian 11+. On hosts without systemd (only used by the test lab) the
   egress policy is not enforced; use `PERMIT_OPEN` there.
-* Users in the allowed group can reach any public destination unless `PERMIT_OPEN` is
-  set. This is the intended function of a tunnel service.
+* Any account the operating system accepts can reach any public destination unless
+  `PERMIT_OPEN` is set. This is the intended function of a tunnel service; which accounts
+  exist is the external account system's responsibility.
 * Hold mode runs the account's login shell with a fixed command, as described above.

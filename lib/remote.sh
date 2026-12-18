@@ -41,8 +41,11 @@ _rarg_ok() { [[ "$1" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; }
 # rssh ENDPOINT_INDEX VERB [ARGS...]  (stdin forwarded; output on stdout)
 # Returns the helper's exit status, or E_REMOTE for connection failures.
 SSHM_RSSH_ERR=""
+# Defence in depth: never fall back to endpoint 0 on an empty/invalid index.
+_ridx_ok() { [[ "${1:-}" =~ ^[0-9]+$ && -n "${E_NAME[$1]:-}" ]]; }
 rssh() {
     local i="$1"; shift
+    _ridx_ok "$i" || { log_error "Internal error: invalid endpoint reference '$i'; nothing was sent."; SSHM_RSSH_ERR="invalid endpoint reference"; return "$E_GENERIC"; }
     local a; for a in "$@"; do _rarg_ok "$a" || { log_error "Refusing unsafe remote argument."; return "$E_VALIDATION"; }; done
     local -a o; mapfile -t o < <(_ssh_opts "${E_APORT[i]}" "${E_KEY[i]}")
     local errf rc; errf="$(mktemp)"
@@ -64,6 +67,7 @@ rssh() {
 
 # Close a batch's shared connection immediately.
 rssh_close() {
+    _ridx_ok "${1:-}" || return 0
     local i="$1"; local -a o; mapfile -t o < <(_ssh_opts "${E_APORT[i]}" "${E_KEY[i]}")
     ssh "${o[@]}" -O exit -- "${E_USER[i]}@${E_HOST[i]}" >/dev/null 2>&1 200>&- || true
 }
@@ -83,31 +87,49 @@ remote_scan_hostkeys() {   # HOST PORT OUTFILE
     [[ -s "$out" ]]
 }
 
-# pin_host_key HOST PORT [EXPECTED_SHA256]
+# pin_host_key HOST PORT [EXPECTED_SHA256] [KNOWN_HOSTS_FILE]
+# With EXPECTED: only the scanned key(s) whose fingerprint is exactly EXPECTED are
+# pinned; every other key the server offers is ignored. Without EXPECTED the
+# administrator must type "yes" after comparing the fingerprints; --yes/
+# SSHM_ASSUME_YES never substitutes for that (host identity is not a default).
 pin_host_key() {
-    local host="$1" port="$2" expect="${3:-}" scan fp
-    scan="$(mktemp)"
-    if ! remote_scan_hostkeys "$host" "$port" "$scan"; then
-        rm -f "$scan"; log_error "Could not read SSH host keys from $host:$port (unreachable or not SSH)."; return "$E_REMOTE"
+    local host="$1" port="$2" expect="${3:-}" kh="${4:-$SSHM_KNOWN_HOSTS}" scan keep line fp
+    if [[ -n "$expect" && ! "$expect" =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]]; then
+        log_error "Invalid fingerprint '$expect' (expected SHA256:<43 base64 characters>)."; return "$E_VALIDATION"
     fi
-    fp="$(ssh-keygen -lf "$scan" 2>/dev/null)"
+    if [[ -z "$expect" && "${SSHM_ASSUME_YES:-0}" == 1 ]]; then
+        log_error "Refusing to trust the host key of $host:$port without verification."
+        log_error "Pass --fingerprint SHA256:... (on the server: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub); --yes never trusts an unverified host key."
+        return "$E_VALIDATION"
+    fi
+    scan="$(mktemp)"; keep="$(mktemp)"
+    if ! remote_scan_hostkeys "$host" "$port" "$scan"; then
+        rm -f "$scan" "$keep"; log_error "Could not read SSH host keys from $host:$port (unreachable or not SSH)."; return "$E_REMOTE"
+    fi
     if [[ -n "$expect" ]]; then
-        if ! grep -qF -- "$expect" <<<"$fp"; then
-            rm -f "$scan"; log_error "Host key fingerprint mismatch for $host:$port. Expected $expect."; return "$E_VALIDATION"
+        while IFS= read -r line; do
+            fp="$(ssh-keygen -lf - <<<"$line" 2>/dev/null | awk '{print $2}')"
+            [[ "$fp" == "$expect" ]] && printf '%s\n' "$line" >>"$keep"
+        done <"$scan"
+        if [[ ! -s "$keep" ]]; then
+            rm -f "$scan" "$keep"; log_error "Host key fingerprint mismatch for $host:$port: no offered key is $expect. Nothing was pinned."
+            return "$E_VALIDATION"
         fi
     else
         echo "Host keys presented by $host (admin port $port):"
-        sed 's/^/    /' <<<"$fp"
+        ssh-keygen -lf "$scan" 2>/dev/null | sed 's/^/    /'
         echo "Compare with the server's real fingerprint (on the server: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub)."
-        confirm "Trust and pin these host keys?" n || { rm -f "$scan"; log_warn "Host key not trusted; aborted."; return "$E_VALIDATION"; }
+        local a; read -r -p 'Type "yes" to trust and pin these host keys: ' a || a=""
+        if [[ "$a" != yes ]]; then rm -f "$scan" "$keep"; log_warn "Host key not trusted; aborted."; return "$E_VALIDATION"; fi
+        cp "$scan" "$keep"
     fi
-    touch "$SSHM_KNOWN_HOSTS"; chmod 0644 "$SSHM_KNOWN_HOSTS"
+    touch "$kh"; chmod 0644 "$kh"
     local entry; [[ "$port" == 22 ]] && entry="$host" || entry="[$host]:$port"
-    ssh-keygen -R "$entry" -f "$SSHM_KNOWN_HOSTS" >/dev/null 2>&1 || true
-    rm -f "$SSHM_KNOWN_HOSTS.old"
-    cat "$scan" >>"$SSHM_KNOWN_HOSTS"
-    rm -f "$scan"
-    log_info "Pinned host keys for $entry."
+    ssh-keygen -R "$entry" -f "$kh" >/dev/null 2>&1 || true
+    rm -f "$kh.old"
+    cat "$keep" >>"$kh"
+    rm -f "$scan" "$keep"
+    log_info "Pinned $(ssh-keygen -lf "$kh" 2>/dev/null | grep -cF -- "$host") verified host key(s) for $entry."
 }
 
 ensure_mgmt_key() {
@@ -160,7 +182,8 @@ remote_bootstrap() {
     ssh "${o[@]}" -O exit -- "$user@$host" >/dev/null 2>&1 || true
     # Verify the restricted management key now works.
     local v
-    v="$(rssh "$i" version)" || { log_error "Management key verification failed."; return "$E_REMOTE"; }
+    v="$(rssh "$i" version)" || { rssh_close "$i"; log_error "Management key verification failed."; return "$E_REMOTE"; }
+    rssh_close "$i"
     log_info "Endpoint '${E_NAME[i]}' enrolled ($v)."
 }
 
@@ -178,7 +201,7 @@ remote_status_cached() {   # INDEX -> prints helper status (cache up to STATUS_C
 remote_cache_invalidate() { rm -f -- "$SSHM_RUN/cache/status-${E_NAME[$1]}"; }
 
 # Helper features this controller relies on (multi-port, firewall, deconfigure).
-SSHM_HELPER_MIN="2.1.0"
+SSHM_HELPER_MIN="2.0.1"
 helper_version_ok() {   # helper_version_ok "sshm-remote X.Y.Z"
     local v="${1##* }"
     [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1

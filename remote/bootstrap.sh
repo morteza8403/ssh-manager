@@ -68,4 +68,8 @@ printf '%s ssh-ed25519 %s ssh-manager-mgmt\n' "$opts" "$key_b64" >>"$tmp"
 chown "$user:$group" "$tmp"; chmod 0600 "$tmp"
 mv -f "$tmp" "$ak"
 logger -t sshm-remote -p daemon.notice "SSH Manager management key enrolled for $user" 2>/dev/null || true
+# Upgrade path: drop account restrictions written by releases before 2.0.1.
+if [[ -f /etc/sshm-endpoint/endpoint.conf ]]; then
+    /usr/local/sbin/sshm-remote migrate >/dev/null || echo "bootstrap warning: migration of the tunnel service configuration failed" >&2
+fi
 echo "bootstrap-ok"

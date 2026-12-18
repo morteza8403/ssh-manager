@@ -37,6 +37,8 @@ SSHM_VERSION="$(cat "$SSHM_LIB/VERSION" 2>/dev/null || echo "2.0.0")"
 # --- Exit codes ---------------------------------------------------------------
 E_OK=0; E_GENERIC=1; E_USAGE=2; E_PERM=3; E_CONFIG=4; E_FIREWALL=5
 E_DNS=6; E_SERVICE=7; E_LOCK=8; E_VALIDATION=9; E_ROLLBACK=10; E_REMOTE=11
+# 12: a change failed AND its automatic rollback did not complete - manual recovery needed.
+E_ROLLBACK_FAILED=12
 
 # --- Terminal / logging ------------------------------------------------------
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then

@@ -157,7 +157,8 @@ menu_endpoints() {
             "Test management SSH connection" "Configure dedicated tunnel service" "Change remote tunnel port" \
             "Start remote tunnel service" "Stop remote tunnel service" "Restart remote tunnel service" \
             "View remote service status" "View remote logs" "Back up remote configuration" "Restore remote configuration" \
-            "Tunnel service settings" "Re-enrol (upgrade helper / re-authorise key)" "Re-pin host key"
+            "Tunnel service settings" "Re-enrol (upgrade helper / re-authorise key)" "Re-pin host key" \
+            "Close all established tunnels (keep service running)"
         case "$c" in
             0) return ;;
             1) _hdr "Foreign servers"; ( load_all; endpoints_table ); pause ;;
@@ -171,7 +172,12 @@ menu_endpoints() {
             6) _hdr "Configure"; _pick_endpoint ep && _run cmd_endpoint configure "$ep" ;;
             7) _hdr "Change remote tunnel port"; _pick_endpoint ep || { pause; continue; }; ask v "New tunnel port" "" is_port; _run cmd_endpoint set-port "$ep" "$v" ;;
             8) _pick_endpoint ep && _run cmd_endpoint start "$ep" ;;
-            9) _pick_endpoint ep && _run cmd_endpoint stop "$ep" ;;
+            9) _hdr "Stop remote tunnel service"; _pick_endpoint ep || { pause; continue; }
+               echo "  1) drain     - stop accepting new tunnels; established tunnels continue (default)"
+               echo "  2) terminate - stop and close every established tunnel now"
+               echo "  The service stays stopped across reboots and automatic recovery until started again."
+               local sm; ask sm "Choice" 1 v_any
+               if [[ "$sm" == 2 ]]; then _run cmd_endpoint stop "$ep" --terminate; else _run cmd_endpoint stop "$ep" --drain; fi ;;
             10) _pick_endpoint ep && _run cmd_endpoint restart "$ep" ;;
             11) _hdr "Remote status"; _pick_endpoint ep && _run cmd_endpoint status "$ep" ;;
             12) _hdr "Remote logs"; _pick_endpoint ep && _run cmd_endpoint logs "$ep" 80 ;;
@@ -181,13 +187,16 @@ menu_endpoints() {
                 ask v "Backup id" "" v_any; _run cmd_endpoint restore "$ep" "$v" ;;
             15) _hdr "Tunnel service settings"; _pick_endpoint ep || { pause; continue; }
                 ( epc_load "$ep"; epc_render | sed 's/^/  /' )
-                echo "  Keys: LISTEN ALLOW_GROUPS ALLOW_USERS PASSWORD_AUTH SESSION_MODE PERMIT_OPEN"
+                echo "  Keys: LISTEN USE_PAM PASSWORD_AUTH SESSION_MODE PERMIT_OPEN"
                 echo "        ALLOWED_SOURCES BLOCK_PRIVATE_EGRESS MAX_STARTUPS CLIENT_ALIVE_INTERVAL ..."
                 local k; ask k "Setting (empty = cancel)" "-" v_any; [[ "$k" == "-" ]] && continue
                 ask v "Value" "" v_any
-                _run bash -c '"$0" endpoint set "$1" "$2" "$3" && "$0" endpoint configure "$1"' "$SSHM_BIN" "$ep" "$k" "$v" ;;
+                _run cmd_endpoint set "$ep" "$k" "$v" ;;
             16) _pick_endpoint ep && _run cmd_endpoint enroll "$ep" ;;
-            17) _pick_endpoint ep && _run cmd_endpoint repin "$ep" ;;
+            17) _hdr "Re-pin host key"; _pick_endpoint ep || { pause; continue; }
+                ask v "Expected fingerprint (SHA256:..., empty = compare interactively)" "-" v_any
+                if [[ "$v" == "-" ]]; then _run cmd_endpoint repin "$ep"; else _run cmd_endpoint repin "$ep" "$v"; fi ;;
+            18) _pick_endpoint ep && _run cmd_endpoint drop-sessions "$ep" ;;
         esac
     done
 }

@@ -249,6 +249,44 @@ fw_live_signature() {
     case "$(fw_backend)" in nftables) fw_nft_live_signature ;; iptables) fw_ipt_live_signature ;; esac
 }
 
+# --- Content integrity ----------------------------------------------------------------------
+# Comments only name rules; they do not prove what a rule does. After every
+# verified apply, the canonical text of everything we own (all expressions,
+# targets, actions, hooks, priorities and jump rules; volatile counters and
+# handles removed) is hashed and kept in tmpfs. Any later change of a rule's
+# match, DNAT target or verdict - even with its comment intact - no longer
+# matches and triggers a re-apply.
+fw_live_canon() {
+    local p="$SSHM_IPT_PREFIX"
+    case "$(fw_backend)" in
+        nftables) nft list table ip "$SSHM_NFT_TABLE" 2>/dev/null | sed -E 's/(packets|bytes) [0-9]+//g; s/ *# handle [0-9]+//' ;;
+        iptables) iptables-save -t nat 2>/dev/null | grep -E -- "(^|-j )$p-(PRE|OUT|POST)( |$)" | sed -E 's/\[[0-9]+:[0-9]+\]//' ;;
+    esac
+    if have iptables-save; then
+        iptables-save -t filter 2>/dev/null | grep -E -- "(^|-j )$p-FWD( |$)" | sed -E 's/\[[0-9]+:[0-9]+\]//'
+    fi
+}
+fw_canon_digest() { fw_live_canon | sha256sum | cut -c1-64; }
+fw_desired_digest() { { fw_backend; fw_desired_signature; } | sha256sum | cut -c1-64; }
+fw_record_canon() { vstate_set fw canon "$(fw_canon_digest)"; vstate_set fw desired "$(fw_desired_digest)"; }
+
+# Structural check of the rendered nft rules: each tunnel has exactly the
+# expected DNAT target, masquerade and accept verdicts (independent of comments).
+fw_nft_expr_ok() {
+    local out i; out="$(nft list table ip "$SSHM_NFT_TABLE" 2>/dev/null)" || return 1
+    # Comments are only labels: drop them before looking at expressions/verdicts.
+    out="$(sed -E 's/ comment "[^"]*"$//' <<<"$out")"
+    local dp='(th|tcp|udp) dport'
+    for ((i=0;i<${#FW_NAME[@]};i++)); do
+        local d="${FW_IP[i]//./\\.}:${FW_DPORT[i]}" lp="${FW_LPORT[i]}" ip="${FW_IP[i]//./\\.}"
+        [[ "$(grep -cE "(^|[[:space:]])$dp $lp dnat to $d$" <<<"$out")" == 2 ]] || return 1
+        grep -qE "ct original proto-dst $lp ip daddr $ip .*$dp ${FW_DPORT[i]} masquerade$" <<<"$out" || return 1
+        grep -qE "ct original proto-dst $lp ct reply ip saddr $ip ct reply proto-src ${FW_DPORT[i]} counter name \"?r_[^ ]+\"? accept$" <<<"$out" || return 1
+    done
+    # Nothing but our own verdicts: no drop/reject/redirect/jump injected into our chains.
+    ! grep -qE '(^|[[:space:]])(drop|reject|redirect|queue|jump|goto)([[:space:]]|$)' <<<"$out"
+}
+
 # 0 = live rules exactly match the desired set (and helpers are in place).
 fw_in_sync() {
     local b; b="$(fw_backend)" || return 1
@@ -263,6 +301,10 @@ fw_in_sync() {
     elif fw_compat_present; then
         return 1
     fi
+    [[ "$b" == nftables ]] && { fw_nft_expr_ok || return 1; }
+    # Content check against the canonical text recorded at the last verified apply.
+    local rc rd; rc="$(vstate_get fw canon)"; rd="$(vstate_get fw desired)"
+    [[ -n "$rc" && "$rd" == "$(fw_desired_digest)" && "$rc" == "$(fw_canon_digest)" ]] || return 1
     return 0
 }
 
@@ -282,6 +324,11 @@ fw_apply() {
         log_error "Firewall verification failed: live rules differ from the desired configuration."
         return "$E_FIREWALL"
     fi
+    if [[ "$b" == nftables ]] && ! fw_nft_expr_ok; then
+        log_error "Firewall verification failed: live rule expressions differ from the rendered rules."
+        return "$E_FIREWALL"
+    fi
+    fw_record_canon
     return 0
 }
 
@@ -290,6 +337,7 @@ fw_down() {
     have nft && fw_nft_down
     have iptables && fw_ipt_down
     fw_compat_down
+    vstate_set fw canon ""
     return 0
 }
 

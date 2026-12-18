@@ -23,13 +23,14 @@ for m in common config firewall remote; do
     source "$LIBROOT/lib/$m.sh" || { echo "cannot load $m.sh" >&2; exit 1; }
 done
 
-PURGE=0 ARCHIVE=1
+PURGE=0 ARCHIVE=1 FORCE=0
 : "${SSHM_ASSUME_YES:=0}"
 for a in "$@"; do
     case "$a" in
         -y|--yes) SSHM_ASSUME_YES=1 ;;
         --purge-endpoints) PURGE=1 ;;
         --no-archive) ARCHIVE=0 ;;
+        --force) FORCE=1 ;;
         *) die "Unknown option: $a" "$E_USAGE" ;;
     esac
 done
@@ -44,12 +45,16 @@ if (( ARCHIVE )) && [[ -d "$SSHM_ETC" ]]; then
     tar -czf "$arc" --exclude='keys' -C / "${SSHM_ETC#/}" 2>/dev/null && chmod 0600 "$arc" && note "Configuration archived to $arc (management keys excluded)."
 fi
 
+PURGE_FAIL=0
 if (( PURGE )); then
     for ((e=0; e<${#E_NAME[@]}; e++)); do
         note "Removing remote components from ${E_NAME[e]}..."
-        if rssh "$e" uninstall; then ok "${E_NAME[e]} cleaned."; else warnp "${E_NAME[e]}: remote cleanup failed; remove /usr/local/sbin/sshm-remote, /etc/sshm-endpoint and sshm-tunnel.service manually."; fi
+        if rssh "$e" uninstall; then ok "${E_NAME[e]} cleaned."; else PURGE_FAIL=1; bad "${E_NAME[e]}: remote cleanup failed; remove /usr/local/sbin/sshm-remote, /etc/sshm-endpoint and sshm-tunnel.service manually."; fi
         rssh_close "$e"
     done
+    if (( PURGE_FAIL && ! FORCE )); then
+        die "Remote cleanup failed on at least one endpoint; SSH Manager was NOT uninstalled from this server (the management key is still needed to retry). Re-run, or add --force to uninstall anyway." "$E_REMOTE"
+    fi
 elif (( ${#E_NAME[@]} )); then
     note "Foreign servers keep their dedicated tunnel service (use --purge-endpoints to remove it)."
 fi
@@ -79,4 +84,8 @@ rm -rf -- "${SSHM_RUN:?}" "${SSHM_VAR:?}" "${SSHM_ETC:?}"
 rm -f -- "$SSHM_BIN"
 rm -rf -- "${SSHM_LIB:?}"
 logger -t ssh-manager -p daemon.notice "SSH Manager uninstalled" 2>/dev/null || true
+if (( PURGE_FAIL )); then
+    bad "SSH Manager uninstalled from this server, but remote cleanup failed on at least one endpoint (see above)."
+    exit "$E_REMOTE"
+fi
 ok "SSH Manager uninstalled."

@@ -60,9 +60,10 @@ up() {
     ip netns exec sm-iran sysctl -qw net.ipv4.ip_forward=1   # web <-> foreign routing for tests
 
     # Accounts on the (shared) container filesystem.
-    getent group sshtunnel >/dev/null || groupadd sshtunnel
+    # Accounts are managed outside SSH Manager: no special group is used anywhere.
+    getent group sshtunnel >/dev/null && groupdel sshtunnel 2>/dev/null   # left over from older test runs
     id sshmadmin >/dev/null 2>&1 || useradd -m -s /bin/bash sshmadmin
-    id tuser >/dev/null 2>&1 || useradd -m -s /bin/bash -G sshtunnel tuser
+    id tuser >/dev/null 2>&1 || useradd -m -s /bin/bash tuser
     id outsider >/dev/null 2>&1 || useradd -m -s /bin/bash outsider
     echo 'tuser:Tunnel-Pass-123' | chpasswd
     usermod -p '*' sshmadmin 2>/dev/null; usermod -p '*' outsider 2>/dev/null

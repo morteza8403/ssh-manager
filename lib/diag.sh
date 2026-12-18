@@ -90,19 +90,25 @@ doctor() {
                 else extra=" - port open but no SSH banner"; fi
             fi
             d_ok "${T_NAME[i]}: TCP $ip:$port reachable in ${ms} ms${extra}"
-            local tp; if tp="$(tunnel_test_path "$i")"; then d_ok "${T_NAME[i]}: full path through NAT on port ${T_LPORT[i]}: $tp"
-            else d_bad "${T_NAME[i]}: destination reachable but test through NAT on port ${T_LPORT[i]} failed" "Check 'Firewall rule integrity' above and other firewalls."; fi
+            local tp; if tp="$(tunnel_verify "$i")"; then
+                if [[ "$tp" == *"tunnel=ok"* ]]; then d_ok "${T_NAME[i]}: tunnel verified end to end through NAT port ${T_LPORT[i]}: $tp"
+                elif [[ "$tp" == *"auth=ok"* ]]; then d_ok "${T_NAME[i]}: authenticated login through NAT port ${T_LPORT[i]} (forwarding not tested): $tp"
+                elif [[ "$tp" == *"banner=ok"* ]]; then d_warn "${T_NAME[i]}: SSH banner through NAT port ${T_LPORT[i]} only; login and forwarding NOT verified" "Set PROBE_USER, PROBE_KEY and PROBE_TARGET (ssh-manager config set ...) for an authenticated tunnel test."
+                else d_ok "${T_NAME[i]}: path through NAT port ${T_LPORT[i]}: $tp"; fi
+            else d_bad "${T_NAME[i]}: test through NAT on port ${T_LPORT[i]} failed: $tp" "Check 'Forwarding rules' above, the endpoint's accounts/keys (for auth) and PERMIT_OPEN (for tunnel)."; fi
         else
             d_bad "${T_NAME[i]}: TCP $ip:$port NOT reachable" "Endpoint down, wrong port, or blocked upstream. Note: TCP reachability is not an SSH login test."
         fi
     done
-    echo "  Note: a reachable port / SSH banner proves the path works; it does not prove that a"
-    echo "        given user can authenticate (that depends on the endpoint's accounts and keys)."
+    echo "  Levels: tcp (port reachable) < banner (sshd answers) < auth (probe login) < tunnel (forwarded"
+    echo "          connection to PROBE_TARGET). Only 'tunnel=ok' proves that tunnelling works."
 
     if (( remote )) && (( ${#E_NAME[@]} > 0 )); then
         echo "${C_BLD}-- Endpoints (management connection)${C_RST}"
         local e out
         for ((e=0;e<${#E_NAME[@]};e++)); do
+            # Local record: known even while the endpoint cannot be reached.
+            [[ "$(state_get "e_${E_NAME[e]}" pending_sync)" == 1 ]] && d_bad "${E_NAME[e]}: port(s) removed while it was unreachable are still open there" "ssh-manager endpoint configure ${E_NAME[e]} (the reconcile timer also retries)"
             if out="$(rssh "$e" status)"; then
                 local -A S=(); kv_parse "$out" S
                 d_ok "${E_NAME[e]}: management SSH ${E_USER[e]}@${E_HOST[e]}:${E_APORT[e]} OK (helper ${S[helper_version]:-?})"
@@ -111,7 +117,18 @@ doctor() {
                 local p; for p in $(ep_ports "$e"); do
                     [[ ",${S[listening]:-}," == *",$p,"* ]] || d_bad "${E_NAME[e]}: not listening on tunnel port $p (tunnels: $(ep_port_users "$e" "$p"))" "ssh-manager endpoint configure ${E_NAME[e]}"
                 done
+                [[ "${S[desired]:-running}" == stopped ]] && d_warn "${E_NAME[e]}: tunnel service intentionally stopped by the administrator" "ssh-manager endpoint start ${E_NAME[e]}"
+                local eg; eg="$(rssh "$e" egress-check 2>/dev/null)"
+                case "$eg" in
+                    *=enforced*) d_ok "${E_NAME[e]}: private-network egress policy enforced by the kernel (cgroup BPF verified)" ;;
+                    *NOT-ENFORCED*|*missing*) d_bad "${E_NAME[e]}: private-network egress policy NOT enforced ($eg)" "Needs systemd with cgroup v2 + BPF; until then use PERMIT_OPEN to restrict destinations." ;;
+                    *unavailable*|*disabled*) d_warn "${E_NAME[e]}: egress policy not verifiable ($eg)" "Requires systemd on the endpoint (BLOCK_PRIVATE_EGRESS=yes)." ;;
+                    *) d_warn "${E_NAME[e]}: egress policy check inconclusive (${eg:-no answer})" "" ;;
+                esac
                 [[ "${S[firewall]:-none}" == failed ]] && d_bad "${E_NAME[e]}: endpoint firewall openings failed" "ssh-manager endpoint configure ${E_NAME[e]}"
+                if [[ "${S[legacy_acl]:-}" == yes ]] || ! helper_version_ok "sshm-remote ${S[helper_version]:-0}"; then
+                    d_warn "${E_NAME[e]}: obsolete account restrictions (AllowGroups/AllowUsers) may still limit who can tunnel" "ssh-manager endpoint enroll ${E_NAME[e]}  (upgrades the helper and migrates the configuration)"
+                fi
                 [[ "${S[helper_version]:-}" == "$SSHM_VERSION" ]] || d_warn "${E_NAME[e]}: helper version ${S[helper_version]:-?} differs from controller $SSHM_VERSION" "Re-enrol the endpoint to upgrade its helper."
                 rssh_close "$e"
             else
@@ -151,7 +168,7 @@ tunnels_table() {
         ip="$(state_get "t_${T_NAME[i]}" ip)"
         h="$(vstate_get "t_${T_NAME[i]}" health)"
         [[ "${T_EN[i]}" == yes ]] || h="disabled"
-        case "$h" in ssh|tcp) st="$C_GRN$h$C_RST" ;; down|no-ip) st="$C_RED$h$C_RST" ;; disabled) st="$C_DIM$h$C_RST" ;; *) st="${h:-unknown}" ;; esac
+        case "$h" in ssh-banner|tcp|tunnel-ok) st="$C_GRN$h$C_RST" ;; down|no-ip) st="$C_RED$h$C_RST" ;; disabled|endpoint-stopped) st="$C_DIM$h$C_RST" ;; *) st="${h:-unknown}" ;; esac
         local tgt="$host:$port"; [[ "${T_TARGET[i]}" == @* ]] && tgt="${T_TARGET[i]}:$port"
         printf '%-14s %-5s %-21s %-26s %-15s %-17b %-10s %-9s\n' "${T_NAME[i]}" "${T_PROTO[i]}" "${T_LADDR[i]}:${T_LPORT[i]}" \
             "${tgt:0:26}" "${ip:--}" "$st" "$(fmt_age "$(state_get "t_${T_NAME[i]}" ip_ts)")" "$(fmt_bytes "${CNT_B[${T_NAME[i]}]:-0}")"

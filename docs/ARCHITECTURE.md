@@ -74,16 +74,27 @@ The configuration on the controller is the source of truth. Each reconcile run:
 3. Builds the desired rule set. Each rule carries a comment
    `sshm|name|proto|laddr|lport|ip|dport`; the sorted set of comments is the
    **signature**.
-4. Compares that signature with the live one, in a single `nft list table` call.
+4. Compares that signature with the live one, in a single `nft list table` call. It
+   also checks the rule *expressions* (DNAT targets, masquerade and accept verdicts, no
+   foreign verdicts in our table) and a digest of the canonical rule text recorded at the
+   last verified apply, so a rule edited behind a correct comment is still detected.
    Rules are rewritten **only if they differ**. In that case the whole table is
    replaced in **one atomic nft transaction**, checked first with `nft -c`, and the
    result is verified afterwards.
 5. Probes health on a schedule:
-   * Endpoints get an SSH-banner probe; unmanaged destinations get a TCP connect.
+   * Endpoints get an SSH-banner probe (health `ssh-banner`; the timer never logs in);
+     unmanaged destinations get a TCP connect. `tunnel test`, `doctor` and the
+     coordinated transaction can go further with `PROBE_USER`/`PROBE_KEY`/`PROBE_TARGET`:
+     authenticated login (`auth`) and data through a real forward (`tunnel`).
    * Healthy tunnels are probed once per DNS interval; unhealthy tunnels every run.
    * After `REMOTE_REPAIR_AFTER` consecutive failures the helper's `repair` verb is
-     called. It only (re)starts `sshm-tunnel.service`. Repair attempts back off
-     exponentially (2 min → 64 min).
+     called. It only (re)starts `sshm-tunnel.service`, and it answers `stopped-by-admin`
+     without doing anything when the service was stopped intentionally. That desired
+     state is stored on the endpoint (`/var/lib/sshm-endpoint/desired`) and on the
+     controller (`e_<name>.state desired=`), so it survives reboots. Repair attempts back
+     off exponentially (2 min → 64 min).
+   * Endpoints with `pending_sync` (a port removed while the endpoint was unreachable)
+     get a coordinated re-sync on timer runs, with backoff (2 min → 64 min).
 
 Routine checks write only to `/run/ssh-manager/state` (tmpfs). Disk state changes only
 when something changes: a new IP, a rule update, a backup.
@@ -114,7 +125,33 @@ NAT apply here ─ path tests ─ remote apply new (close old) ─ commit ──
 The current remote port set comes from the helper's `status` (`config_ports`), not from
 the controller's files, so staging is correct even after drift or a restore. The last
 applied set is recorded as `e_<name>.state ports=…`. A first deployment is rolled back
-with the helper verb `deconfigure`; later ones with `restore <backup>`.
+with the helper verb `deconfigure`; later ones with `restore <backup>`. If a rollback
+step itself fails, the transaction returns exit code 12 and names the server.
+
+The same transaction is used after a restore: `backup restore` brings back the local
+files and re-applies every endpoint (`_coord_presaved`), and `endpoint restore` reads the
+remote backup's settings (`backup-info`), writes them into the controller's files and
+then runs the transaction, so the NAT rules always match the restored foreign ports.
+
+## Endpoint service lifecycle
+
+| Verb (helper) | Listener | Established sessions | Desired state |
+|---|---|---|---|
+| `stop drain` | stopped, unit disabled | continue until clients disconnect | `stopped` |
+| `stop terminate` | stopped, unit disabled | terminated (unit cgroup, or recorded session PIDs) | `stopped` |
+| `drop-sessions` | unchanged | terminated | unchanged |
+| `reload` / `restart` | re-executed (`KillMode=process`) | kept | `running` (restart) |
+| `start` | started, unit enabled | - | `running` |
+| `repair` | started only if desired is `running` | kept | unchanged |
+
+## Accounts
+
+SSH Manager does not manage accounts. The dedicated sshd has no `AllowGroups` or
+`AllowUsers`: whether an account may log in is decided by the operating system (PAM by
+default, `USE_PAM`) and the external account system. The helper accepts the obsolete
+`ALLOW_GROUPS`/`ALLOW_USERS` keys of older configurations and drops them. Its `migrate`
+verb, run by `bootstrap.sh` on re-enrolment, re-applies a deployed configuration
+without them.
 
 ## Firewall ownership
 

@@ -152,6 +152,10 @@ reconcile() {
     build_desired "$force"
     if ! fw_in_sync; then
         local before; before="$(fw_live_signature 2>/dev/null | wc -l)"
+        if [[ -n "$(vstate_get fw canon)" && "$(vstate_get fw desired)" == "$(fw_desired_digest)" \
+              && "$(fw_live_signature)" == "$(fw_desired_signature)" ]]; then
+            log_warn "Forwarding rules were modified outside SSH Manager (rule content differs; comments intact). Restoring them."
+        fi
         if fw_apply; then
             local t; t="$(now)"
             state_set global last_fw_change "$t"
@@ -168,11 +172,14 @@ reconcile() {
         fi
     fi
     (( probe )) && [[ "$(cfg_get HEALTH_PROBE)" == yes ]] && health_probe_due
+    (( probe )) && [[ "${SSHM_RECONCILE_REASON:-timer}" == timer ]] && pending_sync_due
     return 0
 }
 
 # --- Health probing / remote auto-repair -----------------------------------------------------
-# probe_tunnel INDEX -> sets health (ssh|tcp|down|no-ip|disabled); prints it
+# probe_tunnel INDEX -> sets health (ssh-banner|tcp|endpoint-stopped|down|no-ip|disabled); prints it.
+# NOTE: ssh-banner means the dedicated sshd answers; it does not prove that a login or
+# a forward works (see tunnel_verify for authenticated end-to-end checks).
 probe_tunnel() {
     local i="$1" name="${T_NAME[$1]}" host port ip h ms=""
     read -r host port < <(tunnel_dest "$i") || { echo "no-endpoint"; return; }
@@ -182,7 +189,9 @@ probe_tunnel() {
         if [[ -z "$ip" ]]; then h=no-ip
         elif [[ "${T_TARGET[i]}" == @* ]]; then
             local b; b="$(ssh_banner "$ip" "$port" 5)"
-            if [[ "$b" == SSH-* ]]; then h=ssh; else h=down; fi
+            if [[ "$b" == SSH-* ]]; then h=ssh-banner
+            elif [[ "$(state_get "e_${T_TARGET[i]#@}" desired)" == stopped ]]; then h=endpoint-stopped
+            else h=down; fi
         elif ms="$(tcp_probe "$ip" "$port" 5)"; then h=tcp
         else h=down; fi
     fi
@@ -226,6 +235,11 @@ health_probe_due() {
 # Bounded exponential backoff for remote repair attempts.
 remote_auto_repair() {
     local e="$1" n="e_${E_NAME[$1]}" t; t="$(now)"
+    # Intentionally stopped by the administrator: never restart it.
+    if [[ "$(state_get "$n" desired)" == stopped ]]; then
+        log_debug "Endpoint '${E_NAME[e]}' is stopped by the administrator; no automatic repair."
+        return 0
+    fi
     vstate_load "$n"
     local next="${ST[next_repair]:-0}" fails="${ST[repair_fail]:-0}"
     (( t < next )) && return 0
@@ -233,6 +247,11 @@ remote_auto_repair() {
     local out rc
     out="$(rssh "$e" repair)"; rc=$?
     rssh_close "$e"
+    if (( rc == 0 )) && [[ "$out" == stopped-by-admin ]]; then
+        state_set "$n" desired stopped
+        log_info "Endpoint '${E_NAME[e]}': tunnel service is stopped by the administrator (recorded on the endpoint); not restarted."
+        return 0
+    fi
     vstate_load "$n"
     if (( rc == 0 )); then
         ST[repair_fail]=0; ST[next_repair]=$(( t + 300 ))
@@ -245,4 +264,26 @@ remote_auto_repair() {
         log_error "Endpoint '${E_NAME[e]}': remote repair failed (attempt $fails); next attempt in ${back}s. Forwarding rules are kept."
     fi
     vstate_save "$n"
+}
+
+# Endpoints that still expose ports removed while they were unreachable are
+# re-synchronised by the reconcile timer (no extra process), with backoff.
+pending_sync_due() {
+    [[ "${SSHM_IN_SYNC:-0}" == 1 ]] && return 0
+    local e n t next fails; t="$(now)"
+    for ((e=0;e<${#E_NAME[@]};e++)); do
+        n="e_${E_NAME[e]}"
+        [[ "$(state_get "$n" pending_sync)" == 1 ]] || continue
+        next="$(vstate_get "$n" next_sync)"; [[ -n "$next" ]] && (( t < next )) && continue
+        log_info "Endpoint '${E_NAME[e]}': closing port(s) removed while it was unreachable."
+        if SSHM_IN_SYNC=1 coordinated_commit endpoint-sync "${E_NAME[e]}" >/dev/null 2>&1; then
+            log_info "Endpoint '${E_NAME[e]}': obsolete port(s) closed; endpoint in sync."
+        else
+            fails="$(vstate_get "$n" sync_fail)"; fails=$(( ${fails:-0} + 1 ))
+            vstate_set "$n" sync_fail "$fails"
+            vstate_set "$n" next_sync $(( t + 60 * (1 << (fails > 6 ? 6 : fails)) ))
+            log_warn "Endpoint '${E_NAME[e]}': re-sync failed (attempt $fails); obsolete port(s) may still be open there."
+        fi
+        endpoints_load >/dev/null 2>&1; tunnels_load >/dev/null 2>&1
+    done
 }

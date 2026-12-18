@@ -7,7 +7,8 @@ sudo bash tests/run-all.sh
 `run-all.sh` runs, in order: `bash -n` syntax checks, ShellCheck at warning level and
 above, and `tests/e2e.sh`. The end-to-end suite builds a disposable lab of five network
 namespaces. It never touches the host's own network namespace, firewall or sshd.
-It **does** create test accounts (`sshmadmin`, `tuser`, `outsider`), a sudoers file
+It **does** create test accounts (`sshmadmin`, `tuser`, `outsider`, a temporary
+`sshm-newacct`; none is in a special group), a sudoers file
 and files under `/usr/local/sbin` and `/etc/sshm-endpoint` on the host filesystem.
 Run it only in a disposable container or VM, never on a production server.
 
@@ -24,7 +25,7 @@ dedicated sshd all run for real inside the foreign namespaces. DNS is simulated 
 
 ## Coverage
 
-The last run passed all checks (see the summary line printed by the suite).
+The last run (2.0.1, `tests/run-all.sh`) passed 396 of 396 checks, with ShellCheck clean.
 
 | Area | Checks |
 |---|---|
@@ -39,12 +40,25 @@ The last run passed all checks (see the summary line printed by the suite).
 | Recovery | Deleted table and partially deleted rules repaired; simulated reboot (rules + tmpfs state lost, DNS down) restored from last-known IPs; crashed endpoint tunnel sshd restarted via remote auto-repair; management outage leaves forwarding intact |
 | Concurrency | 12 parallel add/reconcile operations: no lost updates, live rules in sync |
 | Firewall safety | Unrelated nft table and iptables rule unchanged throughout; FORWARD DROP (UFW/Docker style) handled with a scoped accept (other forwarding still dropped); compat removed when no longer needed; iptables backend apply/repair/stop; stop removes only our objects |
-| Restricted SSH | Shell, remote command, PTY, SFTP, SCP (both protocols), `-R`, unix-socket forwarding, non-group user, root and password login all refused; `sshd -T` directive checks; PERMIT_OPEN allow-list (loopback admin sshd unreachable); hold mode (no exec); ALLOWED_SOURCES; `-L` and `-D` work |
+| Restricted SSH | Shell, remote command, PTY, SFTP, SCP (both protocols), `-R`, unix-socket forwarding, root and password login (default) all refused; `sshd -T` directive checks; no `AllowGroups`/`AllowUsers` and no `sshtunnel` group; PERMIT_OPEN allow-list (loopback admin sshd unreachable); hold mode (no exec); ALLOWED_SOURCES (lock-out refused and rolled back); `endpoint set` applied immediately; `-L` and `-D` work |
+| Accounts (external) | Existing account in no group tunnels; newly created `useradd` account (password field `!`) tunnels with its key without any SSH Manager change; commands/shell/PTY still refused for it; expired account refused and usable again after the expiry is lifted; `PASSWORD_AUTH=yes`: existing password works, wrong password and locked (`usermod -L`) account refused, root refused; `USE_PAM=no` behaviour; migration of a simulated 2.0.0 deployment (`AllowGroups`) via `endpoint enroll` (outsider refused before, accepted after; `migrate` idempotent; controller upgrade drops the obsolete keys; `doctor` points to the migration) |
+| Audit regressions | Intentional stop (drain) persists on both servers and is not undone by two reconcile runs with remote repair enabled (`health=endpoint-stopped`); drain keeps an established tunnel, `drop-sessions` and `stop --terminate` close it; new port on a stopped endpoint refused (exit 7); restart/reload keep sessions; repin: `--yes` without fingerprint, wrong and malformed fingerprints refused with known_hosts unchanged, correct fingerprint pins only that key; coordinated `backup create`/`restore` across controller and both endpoints (remote setting restored); `endpoint restore` syncs endpoint port and NAT; probe levels (banner only = not verified; authenticated + forwarding = ok; wrong key = failure, non-zero exit); firewall tampering behind an intact comment (accept→drop, DNAT target) detected and repaired; dead admin port and unverified `set-host` refused with nothing saved, verified `set-host` and back; failed purge exits 11 and keeps the endpoint; obsolete port recorded while unreachable, reported by `doctor`, closed by the timer once reachable |
 | Management security | Management key cannot run commands or open forwards; injection via `;` and `$( )` refused; malformed settings refused; host-key change detected and reported |
 | Invalid / malicious input | Names, ports, IPs (octal, out of range, reserved), domains, config-file command substitution, malformed lines, endpoint parameters, non-root modification |
 | Backup / rollback | Local backup/restore (key excluded); remote backup/list/restore; simulated nft failure rolled back automatically |
 | Uninstall | Only owned objects removed (local and remote); admin sshd and accounts untouched; management key de-authorized; sudoers removed |
-| systemd | `systemd-analyze verify` of the controller units and of the generated endpoint unit (`KillMode=process`, `IPAddressDeny`, no `RuntimeDirectory=sshd`) |
+| systemd | `systemd-analyze verify` of the controller units and of the generated endpoint unit (`KillMode=process`, `IPAddressDeny` incl. public local IP, no `RuntimeDirectory=sshd`); `IPAddressAllow` never contains public sources or private ranges, a private range is refused with egress blocking |
+
+## Real-VM integration (`tests/vm-integration.sh`)
+
+The namespace lab cannot provide systemd as PID 1, reboots or cgroup BPF. The script
+`tests/vm-integration.sh` covers these on two disposable VMs, in phases: `install`
+(password or key enrolment, units and timer active, authenticated tunnel, egress
+enforcement, crash recovery, controller-driven repair, stop/start/restart timing),
+`pre-reboot` (intentional stop), `post-reboot` (desired state kept, timer did not restart
+it, forwarding restored), `firewall ufw|firewalld` and `cleanup`. It is **not** part of
+`run-all.sh` and has **not** been run in the development container; see the header of the
+script for the required environment.
 
 ## Not covered by the automated suite
 
@@ -61,7 +75,12 @@ The last run passed all checks (see the summary line printed by the suite).
   after a reboot need a real host.
 * **Password-based enrolment.** It uses OpenSSH's own prompt and needs a TTY. The
   key-based path is tested; the password path is the same code with
-  `PreferredAuthentications` including `password`.
+  `PreferredAuthentications` including `password` (covered by the VM script). Password
+  *authentication of tunnel users* is tested.
+* **Lock contention under real systemd** (`systemctl stop` running `ExecStop`). The
+  non-systemd stop path is tested; the VM script measures stop/restart timing.
+* **Rollback-incomplete (exit 12).** Needs a second, independent failure during a
+  rollback; the code path is reviewed but not provoked by the suite.
 * **Third-party SSH tunnelling apps** (Android/iOS clients). Standard OpenSSH `-L`, `-D`
   and `-N` are tested. Clients that require a session channel should use
   `SESSION_MODE=hold`, which is tested with OpenSSH.

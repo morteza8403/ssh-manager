@@ -32,15 +32,21 @@ checknot() { local d="$1"; shift; if "$@" >/dev/null 2>&1; then fail "$d"; else 
 # HTTP GET through a local -L forward on the client: http_via LPORT
 http_get() { timeout 4 bash -c 'exec 3<>/dev/tcp/$0/$1; printf "GET / HTTP/1.0\r\n\r\n" >&3; tail -n1 <&3' "$1" "$2" 2>/dev/null; }
 # fwd_ok TUNNELPORT DEST DPORT : establish -L and fetch through it
+# (account: $FU, default tuser; key: $FK; or password auth with $FPW via sshpass)
 fwd_ok() {
-    local tport="$1" dst="$2" dp="$3" lp=$((20000 + RANDOM % 20000))
+    local tport="$1" dst="$2" dp="$3" lp=$((20000 + RANDOM % 20000)) u="${FU:-tuser}"
+    local -a auth=("${SSHC[@]}" -i "${FK:-$LAB/tuser_key}")
+    [[ -n "${FPW:-}" ]] && auth=(sshpass -p "$FPW" ssh -F /dev/null -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+                               -o PubkeyAuthentication=no -o ConnectTimeout=5 -o LogLevel=ERROR -o ExitOnForwardFailure=yes)
     CL bash -c '
-        "$@" -N -L '"$lp:$dst:$dp"' tuser@10.10.1.1 & p=$!
+        "$@" -N -L '"$lp:$dst:$dp"' '"$u"'@10.10.1.1 & p=$!
         for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.3; (exec 3<>/dev/tcp/127.0.0.1/'"$lp"') 2>/dev/null && break; done
         r="$(timeout 4 bash -c "exec 3<>/dev/tcp/127.0.0.1/'"$lp"'; printf \"GET / HTTP/1.0\r\n\r\n\" >&3; tail -n1 <&3")"
         kill $p 2>/dev/null; wait $p 2>/dev/null
-        [[ "$r" == hello-from-web ]]' _ "${SSHC[@]}" -i "$LAB/tuser_key" -p "$tport"
+        [[ "$r" == hello-from-web ]]' _ "${auth[@]}" -p "$tport"
 }
+fwd_as() { local FU="$1" FK="$2"; shift 2; fwd_ok "$@"; }            # fwd_as USER KEY TPORT DEST DPORT
+fwd_pw() { local FU="$1" FPW="$2"; shift 2; fwd_ok "$@"; }           # fwd_pw USER PASSWORD TPORT DEST DPORT
 banner_via() { CL timeout 5 bash -c 'exec 3<>/dev/tcp/10.10.1.1/$0; IFS= read -r -t 4 l <&3; [[ "$l" == SSH-* ]]' "$1"; }
 nft_sig() { ip netns exec "$1" nft list ruleset 2>/dev/null | grep -v 'packets\|bytes' | sha256sum; }
 
@@ -111,8 +117,11 @@ T_restrictions() {
     out="$(TU -N -R 31337:127.0.0.1:22 2>&1)"; [[ $? -ne 0 ]] && pass "reverse forwarding (-R) refused" || fail "-R: $out"
     check "no listener created by -R attempt" bash -c "! ip netns exec sm-foreign bash -c 'exec 3<>/dev/tcp/127.0.0.1/31337' 2>/dev/null"
     out="$(TU -N -L 127.0.0.1:41000:/run/sshd.sock 2>&1)"; [[ $? -ne 0 ]] && pass "unix-socket forwarding refused" || fail "streamlocal: $out"
-    out="$(CL timeout 8 "${SSHC[@]}" -i "$LAB/out_key" -p 5566 -N outsider@10.10.1.1 2>&1)"
-    [[ $? -ne 0 ]] && pass "account outside allowed group refused" || fail "outsider: $out"
+    check "existing account in no SSH Manager group can tunnel" fwd_as outsider "$LAB/out_key" 5566 10.10.4.2 80
+    out="$(CL timeout 8 "${SSHC[@]}" -i "$LAB/out_key" -p 5566 outsider@10.10.1.1 id 2>&1)"
+    [[ "$out" != *uid=* ]] && pass "same account still cannot run commands" || fail "outsider exec: $out"
+    check "no AllowGroups/AllowUsers in the dedicated sshd configuration" bash -c "! grep -Eiq '^(AllowGroups|AllowUsers)' /etc/sshm-endpoint/sshd_config"
+    check "no sshtunnel group created" bash -c "! getent group sshtunnel"
     out="$(CL timeout 8 "${SSHC[@]}" -i "$LAB/admin_key" -p 5566 -N root@10.10.1.1 2>&1)"
     [[ $? -ne 0 ]] && pass "root refused on tunnel port" || fail "root: $out"
     if command -v sshpass >/dev/null; then
@@ -121,7 +130,8 @@ T_restrictions() {
     else skip "sshpass not installed"; fi
     check "sshd -T: agent/X11/tunnel/tty disabled" bash -c "sshd -T -f /etc/sshm-endpoint/sshd_config -C user=tuser,host=x,addr=1.2.3.4 | grep -Eqx 'allowagentforwarding no' && sshd -T -f /etc/sshm-endpoint/sshd_config | grep -Eqx 'x11forwarding no' && sshd -T -f /etc/sshm-endpoint/sshd_config | grep -Eqx 'permittty no' && sshd -T -f /etc/sshm-endpoint/sshd_config | grep -Eqx 'permittunnel no' && sshd -T -f /etc/sshm-endpoint/sshd_config | grep -Eqx 'allowtcpforwarding local'"
     # PermitOpen restriction (destination allow-list) pushed from the controller.
-    SM endpoint set foreign1 PERMIT_OPEN "10.10.4.2:80" >/dev/null && SM endpoint configure foreign1 >/dev/null 2>&1
+    check "endpoint set applies a tunnel-service setting immediately (PERMIT_OPEN)" SM endpoint set foreign1 PERMIT_OPEN "10.10.4.2:80"
+    check "remote sshd_config updated by 'endpoint set'" grep -qx 'PermitOpen 10.10.4.2:80' /etc/sshm-endpoint/sshd_config
     check "allowed destination still works with PERMIT_OPEN" fwd_ok 5566 10.10.4.2 80
     checknot "forwarding to foreign loopback admin sshd refused by PERMIT_OPEN" CL bash -c '
         "$@" -N -L 41001:127.0.0.1:22 tuser@10.10.1.1 & p=$!; sleep 1.5
@@ -129,23 +139,81 @@ T_restrictions() {
     checknot "non-allowed port on allowed host refused" CL bash -c '
         "$@" -N -L 41002:10.10.4.2:22 tuser@10.10.1.1 & p=$!; sleep 1.5
         r="$(timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/41002 && echo open")"; sleep 0.5; kill $p; grep -q "administratively prohibited" /dev/null; [[ "$r" == open ]] && timeout 2 bash -c "exec 3<>/dev/tcp/127.0.0.1/41002; read -t 1 <&3"' _ "${SSHC[@]}" -i "$LAB/tuser_key" -p 5566
-    SM endpoint set foreign1 PERMIT_OPEN any >/dev/null && SM endpoint configure foreign1 >/dev/null 2>&1
+    SM endpoint set foreign1 PERMIT_OPEN any >/dev/null 2>&1
     # Hold mode: an inert session stays open, user command never executes.
-    SM endpoint set foreign1 SESSION_MODE hold >/dev/null && SM endpoint configure foreign1 >/dev/null 2>&1
+    SM endpoint set foreign1 SESSION_MODE hold >/dev/null 2>&1
     out="$(TU 'touch /tmp/sshm-pwned; id' </dev/null 2>&1)"
     [[ ! -e /tmp/sshm-pwned && "$out" != *uid=* ]] && pass "hold mode: session allowed but command not executed" || fail "hold mode exec: $out"
     check "hold mode: forwarding works" fwd_ok 5566 10.10.4.2 80
-    SM endpoint set foreign1 SESSION_MODE deny >/dev/null && SM endpoint configure foreign1 >/dev/null 2>&1
+    SM endpoint set foreign1 SESSION_MODE deny >/dev/null 2>&1
     # Source restriction to authorised Iran addresses.
-    SM endpoint set foreign1 ALLOWED_SOURCES 10.10.3.1 >/dev/null
-    checknot "ALLOWED_SOURCES that would lock out this controller is refused (coordinated verify)" SM endpoint configure foreign1
+    checknot "ALLOWED_SOURCES that would lock out this controller is refused (coordinated verify)" SM endpoint set foreign1 ALLOWED_SOURCES 10.10.3.1
+    check "refused setting not kept on the controller" bash -c "! grep -q '^ALLOWED_SOURCES=10.10.3.1' $LAB/ctl/etc/endpoints.d/foreign1.conf"
     check "refused source restriction rolled back remotely (forwarding intact)" fwd_ok 5566 10.10.4.2 80
     # The filter itself (applied directly by the helper, bypassing the controller's verification).
-    ip netns exec sm-foreign bash -c "printf 'PORT=8443\nALLOW_GROUPS=sshtunnel\nALLOWED_SOURCES=10.10.3.1\n' | /usr/local/sbin/sshm-remote apply" >/dev/null 2>&1
+    ip netns exec sm-foreign bash -c "printf 'PORT=8443\nALLOWED_SOURCES=10.10.3.1\n' | /usr/local/sbin/sshm-remote apply" >/dev/null 2>&1
     checknot "ALLOWED_SOURCES blocks other source addresses" fwd_ok 5566 10.10.4.2 80
-    SM endpoint set foreign1 ALLOWED_SOURCES 10.10.2.1 >/dev/null && SM endpoint configure foreign1 >/dev/null 2>&1
+    SM endpoint set foreign1 ALLOWED_SOURCES 10.10.2.1 >/dev/null 2>&1
     check "ALLOWED_SOURCES permits the Iran server" fwd_ok 5566 10.10.4.2 80
-    SM endpoint set foreign1 ALLOWED_SOURCES "" >/dev/null && SM endpoint configure foreign1 >/dev/null 2>&1
+    SM endpoint set foreign1 ALLOWED_SOURCES "" >/dev/null 2>&1
+}
+
+# --- accounts are managed outside SSH Manager --------------------------------------------------
+T_accounts() {
+    local u=sshm-newacct h
+    userdel -r "$u" >/dev/null 2>&1; useradd -m -s /bin/bash "$u"        # password field '!' (key-only)
+    rm -f "$LAB/new_key" "$LAB/new_key.pub"; ssh-keygen -q -t ed25519 -N '' -f "$LAB/new_key"
+    h="$(getent passwd "$u" | cut -d: -f6)"; install -d -m 700 -o "$u" -g "$u" "$h/.ssh"
+    install -m 600 -o "$u" -g "$u" "$LAB/new_key.pub" "$h/.ssh/authorized_keys"
+    local sig; sig="$(sha256sum </etc/sshm-endpoint/sshd_config)"
+    check "newly created account (no special group) tunnels with its own key" fwd_as "$u" "$LAB/new_key" 5566 10.10.4.2 80
+    check "no SSH Manager change was needed for the new account" test "$sig" == "$(sha256sum </etc/sshm-endpoint/sshd_config)"
+    local out; out="$(CL timeout 8 "${SSHC[@]}" -i "$LAB/new_key" -p 5566 "$u@10.10.1.1" id 2>&1)"
+    [[ "$out" != *uid=* ]] && pass "new account: remote command refused" || fail "new account exec: $out"
+    out="$(CL timeout 8 "${SSHC[@]}" -tt -i "$LAB/new_key" -p 5566 "$u@10.10.1.1" 2>&1 </dev/null)"
+    [[ "$out" != *"$u@"* && "$out" != *uid=* ]] && pass "new account: interactive shell/PTY refused" || fail "new account shell: $out"
+    chage -E 0 "$u"
+    checknot "expired account (set by the account system) refused" fwd_as "$u" "$LAB/new_key" 5566 10.10.4.2 80
+    chage -E -1 "$u"
+    check "account usable again after the expiry is lifted" fwd_as "$u" "$LAB/new_key" 5566 10.10.4.2 80
+    if command -v sshpass >/dev/null; then
+        echo "$u:New-Acct-Pass-77" | chpasswd
+        checknot "password login refused while PASSWORD_AUTH=no" fwd_pw "$u" New-Acct-Pass-77 5566 10.10.4.2 80
+        check "PASSWORD_AUTH=yes applied remotely from the controller" SM endpoint set foreign1 PASSWORD_AUTH yes
+        check "new account tunnels with its existing password" fwd_pw "$u" New-Acct-Pass-77 5566 10.10.4.2 80
+        checknot "wrong password refused" fwd_pw "$u" wrong-password 5566 10.10.4.2 80
+        usermod -L "$u"
+        checknot "locked account (usermod -L): password login refused" fwd_pw "$u" New-Acct-Pass-77 5566 10.10.4.2 80
+        usermod -U "$u"
+        checknot "root password login still refused" fwd_pw root x 5566 10.10.4.2 80
+        SM endpoint set foreign1 PASSWORD_AUTH no >/dev/null 2>&1
+        checknot "PASSWORD_AUTH=no restored" fwd_pw "$u" New-Acct-Pass-77 5566 10.10.4.2 80
+        usermod -p '!' "$u"
+    else skip "sshpass not installed: password tests"; fi
+    # USE_PAM=no: sshd's own shadow check (locked '!' accounts refused).
+    check "USE_PAM=no applied" SM endpoint set foreign1 USE_PAM no
+    checknot "USE_PAM=no: key-only account with '!' password field refused (documented)" fwd_as "$u" "$LAB/new_key" 5566 10.10.4.2 80
+    check "USE_PAM=no: account with a usable password field still tunnels" fwd_ok 5566 10.10.4.2 80
+    SM endpoint set foreign1 USE_PAM yes >/dev/null 2>&1
+    check "USE_PAM=yes restored" fwd_as "$u" "$LAB/new_key" 5566 10.10.4.2 80
+    # Migration of a pre-2.0.1 deployment that still restricts accounts.
+    printf 'ALLOW_GROUPS=sshtunnel\n' >>/etc/sshm-endpoint/endpoint.conf
+    echo 'AllowGroups sshtunnel' >>/etc/sshm-endpoint/sshd_config
+    ip netns exec sm-foreign pkill -HUP -f 'sshd -f /etc/sshm-endpoint/sshd_config'; sleep 0.5
+    checknot "simulated old deployment: account outside the group refused" fwd_as outsider "$LAB/out_key" 5566 10.10.4.2 80
+    printf 'ALLOW_GROUPS=sshtunnel\nALLOW_USERS=\n' >>"$LAB/ctl/etc/endpoints.d/foreign1.conf"
+    check "controller still loads old per-endpoint settings" SM config validate
+    check "remote status reports the obsolete restriction" bash -c "ip netns exec sm-foreign /usr/local/sbin/sshm-remote status | grep -qx 'legacy_acl=yes'"
+    SM doctor >"$LAB/acl-doctor.log" 2>&1
+    check "doctor points to the migration" grep -q 'endpoint enroll foreign1' "$LAB/acl-doctor.log"
+    check "re-enrolment from the controller migrates the endpoint" SMY endpoint enroll foreign1 --boot-key "$LAB/admin_key"
+    check "obsolete AllowGroups removed from the remote sshd" bash -c "! grep -Eq '^(AllowGroups|AllowUsers)' /etc/sshm-endpoint/sshd_config && ! grep -q ALLOW_ /etc/sshm-endpoint/endpoint.conf"
+    check "account outside any group tunnels after migration" fwd_as outsider "$LAB/out_key" 5566 10.10.4.2 80
+    check "existing tunnel account unaffected by migration" fwd_ok 5566 10.10.4.2 80
+    check "helper migrate is idempotent" bash -c "ip netns exec sm-foreign /usr/local/sbin/sshm-remote migrate | grep -qx 'migrate=none'"
+    check "upgrade drops obsolete keys from controller settings" bash -c "$(printf '%q ' ip netns exec sm-iran env $ENVS) SSHM_ASSUME_YES=1 bash $REPO/install.sh --upgrade --no-deps --no-snapshot >/dev/null 2>&1; ! grep -q ALLOW_ $LAB/ctl/etc/endpoints.d/foreign1.conf"
+    check "forwarding intact after upgrade" fwd_ok 5566 10.10.4.2 80
+    userdel -r "$u" >/dev/null 2>&1
 }
 
 T_mgmt_security() {
@@ -156,7 +224,7 @@ T_mgmt_security() {
     [[ ! -e /tmp/sshm-inj ]] && pass "shell metacharacters in remote command not executed" || fail "injection"
     out="$(ip netns exec sm-iran "${base[@]}" 'port-check $(id)' 2>&1)"; [[ "$out" == *invalid* ]] && pass "helper rejects unsafe arguments" || fail "helper args: $out"
     out="$(printf 'PORT=8443\nALLOW_USERS=a b\n' | ip netns exec sm-iran "${base[@]}" apply 2>&1)"; [[ "$out" == *malformed* || "$out" == *invalid* ]] && pass "helper rejects malformed settings" || fail "helper settings: $out"
-    out="$(printf 'PORT=22\nALLOW_GROUPS=sshtunnel\n' | ip netns exec sm-iran "${base[@]}" apply 2>&1)"; [[ "$out" == *administrative* ]] && pass "helper refuses the admin SSH port" || fail "admin port: $out"
+    out="$(printf 'PORT=22\n' | ip netns exec sm-iran "${base[@]}" apply 2>&1)"; [[ "$out" == *administrative* ]] && pass "helper refuses the admin SSH port" || fail "admin port: $out"
     checknot "management key cannot open port forwards (restrict)" ip netns exec sm-iran bash -c '
         "$@" -o ExitOnForwardFailure=yes -N -L 41010:127.0.0.1:22 & p=$!; sleep 1.5
         r="$(timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/41010; IFS= read -r -t 2 l <&3; echo \$l")"; kill $p 2>/dev/null; [[ "$r" == SSH-* ]]' _ "${base[@]}"
@@ -302,8 +370,16 @@ EOF
     check "tunnel sharing a port can be deleted while unreachable" SMYQ tunnel delete m3
     SMY tunnel delete m2 >"$LAB/rmonly.log" 2>&1; rc=$?
     check "removal-only change applied locally while unreachable (with warning)" bash -c "[[ $rc == 0 ]] && grep -q 'only removes port' $LAB/rmonly.log && ! grep -q '^m2 ' $LAB/ctl/etc/tunnels.conf"
+    check "obsolete port still open remotely is recorded (pending_sync)" grep -q '^pending_sync=1' "$LAB/ctl/var/state/e_foreign1.state"
+    SM doctor >"$LAB/pending-doctor.log" 2>&1
+    check "doctor reports the still-open obsolete port" grep -q 'removed while it was unreachable are still open' "$LAB/pending-doctor.log"
+    SM reconcile >"$LAB/pending1.log" 2>&1
+    check "timer reconcile while still unreachable: retry scheduled, port stays recorded" bash -c "grep -q 're-sync failed (attempt 1)' $LAB/pending1.log && grep -q '^pending_sync=1' $LAB/ctl/var/state/e_foreign1.state"
     ip netns exec sm-foreign nft delete table inet test_mgmt_block
-    check "re-sync closes the obsolete port afterwards" bash -c "$(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") endpoint configure foreign1 >/dev/null 2>&1 && $(declare -f fl); ! fl 9604 && fl 9444"
+    I bash -c "sed -i '/^next_sync=/d' $LAB/ctl/run/state/e_foreign1.state" 2>/dev/null
+    SM reconcile >"$LAB/pending2.log" 2>&1
+    check "timer reconcile closes the obsolete port automatically once reachable" bash -c "$(declare -f fl); ! fl 9604 && fl 9444 && grep -q 'obsolete port(s) closed' $LAB/pending2.log"
+    check "pending_sync cleared after the re-sync" bash -c "! grep -q '^pending_sync=1' $LAB/ctl/var/state/e_foreign1.state"
 
     # --- coordinated rollback: path verification fails after the remote change ---
     ip netns exec sm-iran nft -f - <<'EOF'
@@ -523,7 +599,7 @@ T_inputs() {
     sed -i '$d' "$LAB/ctl/etc/tunnels.conf"
     checknot "endpoint with equal tunnel/admin port rejected" SMY endpoint add bad --host 10.10.2.2 --tunnel-port 22 --admin-port 22 --user root --no-enroll
     checknot "endpoint with injected user rejected" SMY endpoint add bad --host 10.10.2.2 --tunnel-port 9 --admin-port 22 --user 'root;id' --no-enroll
-    checknot "endpoint setting injection rejected" SM endpoint set foreign1 ALLOW_USERS 'a b'
+    checknot "endpoint setting injection rejected" SM endpoint set foreign1 PERMIT_OPEN 'a b'
     checknot "non-root cannot modify" ip netns exec sm-iran su -s /bin/bash nobody -c "env $ENVS $LAB/ctl/bin/ssh-manager tunnel add zz --port 6700 --dest 10.10.4.2 --dest-port 80"
 }
 
@@ -550,6 +626,139 @@ T_backup() {
     check "config restored after failed apply" bash -c "grep -q '^web tcp \* 6082 ' $LAB/ctl/etc/tunnels.conf"
     rm -rf "$LAB/fakebin"
     SM tunnel set web port 6080 >/dev/null 2>&1
+}
+
+# --- production-readiness audit (2.0.1) regression tests -----------------------------------------
+SMS() { I SSHM_ASSUME_YES=1 "$LAB/ctl/bin/ssh-manager" "$@"; }       # with --yes, output kept
+lsess() {   # lsess LPORT TPORT : open a long-lived -L session through the given tunnel port
+    CL bash -c '"$@" -N -L '"$1"':10.10.4.2:80 tuser@10.10.1.1 & echo $! >'"$LAB/sess-$1.pid" _ "${SSHC[@]}" -i "$LAB/tuser_key" -p "$2"
+    sleep 1.5
+}
+sess_ok() { CL bash -c "$(declare -f http_get); [[ \$(http_get 127.0.0.1 $1) == hello-from-web ]]"; }
+sess_end() { kill "$(cat "$LAB/sess-$1.pid" 2>/dev/null)" 2>/dev/null; rm -f "$LAB/sess-$1.pid"; }
+st() { grep -q "^$2=$3\$" "$LAB/ctl/var/state/$1.state"; }
+
+T_audit() {
+    local out rc
+    # 1/6. Intentional stop is persistent and never undone by automatic recovery; drain vs terminate.
+    lsess 42200 5567
+    check "drain: session established before the stop" sess_ok 42200
+    SMS endpoint stop foreign2 --drain >"$LAB/stop.log" 2>&1; rc=$?
+    check "endpoint stop --drain succeeds" bash -c "[[ $rc == 0 ]] && grep -q 'mode=drain' $LAB/stop.log"
+    checknot "drain: no new tunnels accepted" banner_via 5567
+    check "drain: established tunnel keeps working" sess_ok 42200
+    check "desired state 'stopped' persisted on the controller" st e_foreign2 desired stopped
+    check "desired state 'stopped' persisted on the endpoint" bash -c "$(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") endpoint status foreign2 | grep -q 'desired=stopped'"
+    I bash -c "$LAB/ctl/bin/ssh-manager config set REMOTE_REPAIR_AFTER 1" >/dev/null 2>&1
+    rm -f "$LAB/ctl/run/state/t_t2.state"
+    SM reconcile >"$LAB/norepair.log" 2>&1; SM reconcile >>"$LAB/norepair.log" 2>&1
+    checknot "auto-recovery does not restart an intentionally stopped service" banner_via 5567
+    checknot "no remote repair attempted for the stopped endpoint" grep -q 'remote repair result: repaired' "$LAB/norepair.log"
+    check "health reports endpoint-stopped (not a failure)" bash -c "grep -q '^health=endpoint-stopped' $LAB/ctl/run/state/t_t2.state"
+    check "drop-sessions closes the drained tunnel" SMS endpoint drop-sessions foreign2
+    sleep 0.5; checknot "drained session terminated" sess_ok 42200; sess_end 42200
+    SM tunnel add t9 --port 5599 --endpoint foreign2 --dest-port 9030 >"$LAB/stopped-add.log" 2>&1; rc=$?
+    check "new port on a stopped endpoint refused (service exit 7), nothing saved" bash -c "[[ $rc == 7 ]] && ! grep -q '^t9 ' $LAB/ctl/etc/tunnels.conf"
+    check "endpoint start" SMS endpoint start foreign2
+    check "tunnel works again after start" fwd_ok 5567 10.10.4.2 80
+    check "desired state back to running" st e_foreign2 desired running
+    lsess 42201 5567
+    check "terminate: session established" sess_ok 42201
+    SMS endpoint stop foreign2 --terminate >"$LAB/stop2.log" 2>&1
+    sleep 0.5
+    check "stop --terminate reported" grep -q 'mode=terminate' "$LAB/stop2.log"
+    checknot "stop --terminate closed the established tunnel" sess_ok 42201
+    sess_end 42201
+    SMS endpoint start foreign2 >/dev/null 2>&1
+    lsess 42202 5567
+    check "endpoint restart keeps established tunnels" bash -c "$(printf '%q ' ip netns exec sm-iran env $ENVS SSHM_ASSUME_YES=1 "$LAB/ctl/bin/ssh-manager") endpoint restart foreign2 >/dev/null 2>&1"
+    check "session survived the restart" sess_ok 42202
+    check "endpoint reload" SMS endpoint reload foreign2
+    check "session survived the reload" sess_ok 42202
+    sess_end 42202
+    check "tunnel through foreign2 after restart/reload" fwd_ok 5567 10.10.4.2 80
+
+    # 2. Host key pinning: --yes never trusts an unverified key; a fingerprint pins only that key.
+    local fp kh="$LAB/ctl/etc/known_hosts" khs; fp="$(ssh-keygen -lf "$LAB/f1_hostkey.pub" | awk '{print $2}')"
+    khs="$(sha256sum <"$kh")"
+    SMS endpoint repin foreign1 >"$LAB/repin1.log" 2>&1; rc=$?
+    check "repin with --yes and no fingerprint refused" bash -c "[[ $rc != 0 ]] && grep -q 'never trusts an unverified host key' $LAB/repin1.log"
+    check "known_hosts unchanged after the refusal" test "$khs" == "$(sha256sum <"$kh")"
+    checknot "repin with a wrong fingerprint refused" SMS endpoint repin foreign1 "SHA256:$(printf 'A%.0s' {1..43})"
+    check "known_hosts unchanged after the mismatch" test "$khs" == "$(sha256sum <"$kh")"
+    checknot "malformed fingerprint refused" SMS endpoint repin foreign1 "SHA256:short"
+    check "repin with the correct fingerprint" SMS endpoint repin foreign1 "$fp"
+    local nk; nk="$(ssh-keyscan -p 22 10.10.2.2 2>/dev/null | grep -c .)"
+    check "only the verified key is pinned (server offers $nk keys)" bash -c "[[ \$(grep -c '^10.10.2.2 ' $kh) == 1 ]] && ssh-keygen -lf $kh | grep -q '$fp'"
+    check "management works with the pinned key" SM endpoint test foreign1
+
+    # 4. Coordinated backup and restore across controller and endpoints.
+    local id; out="$(SM backup create 2>&1)"; id="$(awk 'END{print $NF}' <<<"$out")"
+    check "backup create covers this server and both endpoints" bash -c "grep -q 'Backup of this server + 2 endpoint(s) created' <<<'$out' && grep -q '^foreign1=' $LAB/ctl/var/backups/$id/remote.ids && grep -q '^foreign2=' $LAB/ctl/var/backups/$id/remote.ids"
+    check "endpoint setting changed (MAX_AUTH_TRIES 5)" SM endpoint set foreign1 MAX_AUTH_TRIES 5
+    check "remote sshd has MaxAuthTries 5" grep -qx 'MaxAuthTries 5' /etc/sshm-endpoint/sshd_config
+    check "coordinated restore" SMS backup restore "$id"
+    check "restore re-applied the endpoint settings remotely (MaxAuthTries 3)" grep -qx 'MaxAuthTries 3' /etc/sshm-endpoint/sshd_config
+    check "foreign1 tunnel works after coordinated restore" fwd_ok 5577 10.10.4.2 80
+    check "foreign2 tunnel works after coordinated restore" fwd_ok 5567 10.10.4.2 80
+    local rid; rid="$(SM endpoint backup foreign1)"
+    check "foreign tunnel port moved to 9445" SM endpoint set-port foreign1 9445
+    check "remote restore of a backup taken on 9444" SMS endpoint restore foreign1 "$rid"
+    check "remote restore synced the controller (endpoint port 9444)" grep -q '^foreign1 10.10.2.2 9444 ' "$LAB/ctl/etc/endpoints.conf"
+    check "remote restore synced local NAT (-> 10.10.2.2:9444)" nat_to '10.10.2.2:9444'
+    check "remote restore closed 9445" bash -c "$(declare -f fl); fl 9444 && ! fl 9445"
+    check "tunnel works after remote restore" fwd_ok 5577 10.10.4.2 80
+
+    # 7. Diagnostics: banner-only vs authenticated SSH vs real tunnelling.
+    SM tunnel test main >"$LAB/probe0.log" 2>&1
+    check "without probe credentials: banner only, reported as not verified" grep -q 'tunnel=not-verified' "$LAB/probe0.log"
+    I bash -c "$LAB/ctl/bin/ssh-manager config set PROBE_USER tuser && $LAB/ctl/bin/ssh-manager config set PROBE_KEY $LAB/tuser_key && $LAB/ctl/bin/ssh-manager config set PROBE_TARGET 10.10.4.2:80" >/dev/null 2>&1
+    SM tunnel test main >"$LAB/probe1.log" 2>&1; rc=$?
+    check "with probe credentials: authenticated + real forwarding verified" bash -c "[[ $rc == 0 ]] && grep -q 'auth=ok' $LAB/probe1.log && grep -q 'tunnel=ok' $LAB/probe1.log"
+    check "tunnel host key pinned for probes" test -s "$LAB/ctl/etc/tunnel_known_hosts"
+    I bash -c "$LAB/ctl/bin/ssh-manager config set PROBE_KEY $LAB/out_key" >/dev/null 2>&1
+    SM tunnel test main >"$LAB/probe2.log" 2>&1; rc=$?
+    check "wrong probe key: authentication failure reported, non-zero exit" bash -c "[[ $rc != 0 ]] && grep -qi 'auth=fail' $LAB/probe2.log"
+    I bash -c "$LAB/ctl/bin/ssh-manager config set PROBE_KEY $LAB/tuser_key" >/dev/null 2>&1
+
+    # 8. Firewall integrity: expressions/actions are checked, not just comments.
+    local line h expr
+    line="$(ip netns exec sm-iran nft -a list chain ip ssh_manager forward | grep 'sshm|main|')"
+    h="${line##*# handle }"; expr="$(sed -E 's/^[[:space:]]+//; s/ # handle [0-9]+$//' <<<"$line")"
+    ip netns exec sm-iran nft replace rule ip ssh_manager forward handle "$h" "${expr/ accept / drop }"
+    check "tampered verdict (accept -> drop, comment kept) detected" bash -c "! $(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") doctor --local"
+    SM reconcile >"$LAB/tamper.log" 2>&1
+    check "tampered rule repaired by reconcile (logged as outside modification)" bash -c "grep -q 'modified outside SSH Manager' $LAB/tamper.log && $(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") doctor --local"
+    line="$(ip netns exec sm-iran nft -a list chain ip ssh_manager prerouting | grep 'sshm|main|')"
+    h="${line##*# handle }"; expr="$(sed -E 's/^[[:space:]]+//; s/ # handle [0-9]+$//' <<<"$line")"
+    ip netns exec sm-iran nft replace rule ip ssh_manager prerouting handle "$h" "$(sed -E 's/dnat to [0-9.]+:[0-9]+/dnat to 10.10.4.2:22/' <<<"$expr")"
+    check "tampered DNAT target (comment kept) detected" bash -c "! $(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") doctor --local"
+    SM reconcile >/dev/null 2>&1
+    check "tampered DNAT target repaired" bash -c "$(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") doctor --local && $(declare -f nat_to); nat_to 'dport 5577 dnat to 10.10.2.2:9444'"
+    check "forwarding works after integrity repair" fwd_ok 5577 10.10.4.2 80
+
+    # 9. Management connection changes are verified before they are committed.
+    local eb; eb="$(cat "$LAB/ctl/etc/endpoints.conf")"
+    SMS endpoint set-admin-port foreign1 2222 --fingerprint "$fp" >"$LAB/setap.log" 2>&1; rc=$?
+    check "admin port change to a dead port refused, nothing saved" bash -c "[[ $rc != 0 ]] && [[ \"\$(cat $LAB/ctl/etc/endpoints.conf)\" == '$eb' ]]"
+    checknot "set-host with --yes and no fingerprint refused" SMS endpoint set-host foreign1 f1.example.test
+    check "known_hosts still holds the original entry" grep -q '^10.10.2.2 ' "$kh"
+    check "set-host to a name of the same server (fingerprint verified)" SMS endpoint set-host foreign1 f1.example.test --fingerprint "$fp"
+    check "management works via the new host name; old pin removed" bash -c "$(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") endpoint test foreign1 >/dev/null && grep -q '^f1.example.test ' $kh && ! grep -q '^10.10.2.2 ' $kh"
+    check "set-host back to the address" SMS endpoint set-host foreign1 10.10.2.2 --fingerprint "$fp"
+    check "tunnel works after the host changes" fwd_ok 5577 10.10.4.2 80
+
+    # 10. Exit codes: a failed purge never reports success and keeps the endpoint.
+    out="$(sha256sum </etc/sshm-endpoint/sshd_config)"
+    SMS endpoint remove nosuch --purge >"$LAB/purge0.log" 2>&1; rc=$?
+    check "remove of an unknown endpoint refused (usage exit 2)" bash -c "[[ $rc == 2 ]] && grep -q 'No such endpoint' $LAB/purge0.log"
+    check "...and no other endpoint was touched" bash -c "test -x /usr/local/sbin/sshm-remote && [[ \"\$(sha256sum </etc/sshm-endpoint/sshd_config)\" == '$out' ]]"
+    check "endpoint f3 saved without enrolment (same server, account without the management key)" SMS endpoint add f3 --host 10.10.2.2 --tunnel-port 9100 --admin-port 22 --user outsider --fingerprint "$fp" --no-enroll
+    SMS endpoint remove f3 --purge >"$LAB/purge.log" 2>&1; rc=$?
+    check "purge failure -> remote-failure exit (11), endpoint kept" bash -c "[[ $rc == 11 ]] && grep -q '^f3 ' $LAB/ctl/etc/endpoints.conf"
+    check "removal without purge works" SMS endpoint remove f3
+    check "pinned key shared with foreign1 kept after removing f3" SM endpoint test foreign1
+    checknot "f3 gone" grep -q '^f3 ' "$LAB/ctl/etc/endpoints.conf"
 }
 
 T_update() {
@@ -618,7 +827,7 @@ T_interactive_install() {
     rm -rf "$LAB/ctl"
     # Answers: incoming port, foreign host (domain), tunnel port, admin port,
     # remote user, auth method (2 = key), key path, DNS interval, trust host key.
-    printf '5566\nf1.example.test\n\n\nsshmadmin\n2\n%s\n\ny\n' "$LAB/admin_key" \
+    printf '5566\nf1.example.test\n\n\nsshmadmin\n2\n%s\n\nyes\n' "$LAB/admin_key" \
         | I bash "$REPO/install.sh" --no-deps --allow-private-dest >"$LAB/interactive.log" 2>&1
     check "interactive installer completes" grep -q 'Installation complete' "$LAB/interactive.log"
     check "host key fingerprint shown for confirmation" grep -q 'Compare with the server' "$LAB/interactive.log"
@@ -633,16 +842,21 @@ T_units() {
     sed -i "s#/usr/local/bin/ssh-manager#/bin/true#" "$d"/*.service
     check "systemd units verify" systemd-analyze verify "$d"/ssh-manager.service "$d"/ssh-manager-reconcile.service "$d"/ssh-manager-reconcile.timer
     # The endpoint unit generated by the helper.
-    bash -c "source <(sed -n '/^render_unit()/,/^}/p;/^render_egress()/,/^}/p' $REPO/remote/sshm-remote); VERSION=2.0.0; SSHD=/usr/sbin/sshd; SSHD_CONF=/etc/ssh/sshd_config; declare -A C=([BLOCK_PRIVATE_EGRESS]=yes [ALLOWED_SOURCES]=1.2.3.4); is_ipv4(){ return 0; }; local_ipv4s(){ echo 203.0.113.5; }; render_unit" >"$d/sshm-tunnel.service"
+    local src="source <(sed -n '/^EGRESS_DENY_V4=/,/^# egress-check/p;/^render_unit()/,/^}/p' $REPO/remote/sshm-remote); VERSION=2.0.1; SSHD=/usr/sbin/sshd; SSHD_CONF=/etc/ssh/sshd_config; HELPER=/usr/local/sbin/sshm-remote; is_ipv4(){ [[ \$1 =~ ^[0-9.]+\$ ]]; }; local_ipv4s(){ echo 203.0.113.5; echo 10.1.2.3; }; fail(){ echo \"FAIL: \$1\"; exit 9; }"
+    bash -c "$src; declare -A C=([BLOCK_PRIVATE_EGRESS]=yes [ALLOWED_SOURCES]=198.51.100.7,10.10.2.1,203.0.113.0/24); render_unit" >"$d/sshm-tunnel.service"
+    check "endpoint unit: public ingress source is NOT an egress exception" bash -c "grep '^IPAddressAllow=' $d/sshm-tunnel.service | grep -vq '198.51.100'; ! grep -q '^IPAddressAllow=.*203.0.113' $d/sshm-tunnel.service"
+    check "endpoint unit: single private source (/32) is the only private exception" grep -qx 'IPAddressAllow=10.10.2.1' "$d/sshm-tunnel.service"
+    check "endpoint unit: private range in ALLOWED_SOURCES refused with egress blocking" bash -c "$src; declare -A C=([BLOCK_PRIVATE_EGRESS]=yes [ALLOWED_SOURCES]=10.10.0.0/16); check_egress_sources | grep -q 'private/local network range'"
+    check "endpoint unit: private range accepted when egress blocking is off" bash -c "$src; declare -A C=([BLOCK_PRIVATE_EGRESS]=no [ALLOWED_SOURCES]=10.10.0.0/16); check_egress_sources"
     check "generated endpoint unit verifies" systemd-analyze verify "$d/sshm-tunnel.service"
     check "endpoint unit: KillMode=process keeps sessions on restart" grep -q '^KillMode=process' "$d/sshm-tunnel.service"
-    check "endpoint unit: kernel egress policy (IPAddressDeny)" grep -q '^IPAddressDeny=.*10.0.0.0/8.*203.0.113.5' "$d/sshm-tunnel.service"
+    check "endpoint unit: kernel egress policy (IPAddressDeny incl. public local IP)" grep -q '^IPAddressDeny=.*10.0.0.0/8.*203.0.113.5' "$d/sshm-tunnel.service"
     check "endpoint unit: never uses RuntimeDirectory=sshd" bash -c "! grep -q '^RuntimeDirectory' $d/sshm-tunnel.service"
     rm -rf "$d"
 }
 
-ALL=(T_units T_install T_dataplane T_restrictions T_mgmt_security T_multi T_changes T_dest_ports T_endpoint_firewall T_dns T_recovery T_concurrency
-     T_firewall_safety T_inputs T_backup T_update T_cli T_legacy T_uninstall T_interactive_install)
+ALL=(T_units T_install T_dataplane T_restrictions T_accounts T_mgmt_security T_multi T_changes T_dest_ports T_endpoint_firewall T_dns T_recovery T_concurrency
+     T_firewall_safety T_inputs T_backup T_audit T_update T_cli T_legacy T_uninstall T_interactive_install)
 
 [[ "$(id -u)" -eq 0 ]] || { echo "run as root"; exit 2; }
 if [[ $# -gt 0 ]]; then SEL=("$@"); else SEL=("${ALL[@]}"); bash "$REPO/tests/topology.sh" up || exit 1; fi

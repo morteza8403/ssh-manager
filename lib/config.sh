@@ -26,6 +26,8 @@ kv_load() {
         if [[ "$line" =~ ^([A-Z_][A-Z0-9_]*)=(.*)$ ]]; then
             key="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[2]}"
             [[ "$val" =~ ^\"(.*)\"$ ]] && val="${BASH_REMATCH[1]}"
+            # Keys removed in 2.0.1 (account restrictions): dropped silently.
+            [[ "$key" == ALLOW_GROUPS || "$key" == ALLOW_USERS ]] && continue
             if [[ -z "${_vt[$key]:-}" ]]; then log_warn "$file:$n: unknown key '$key' ignored."; continue; fi
             if ! "${_vt[$key]}" "$val"; then log_error "$file:$n: invalid value for $key."; errs=$((errs+1)); continue; fi
             _t[$key]="$val"
@@ -50,6 +52,8 @@ declare -gA CFG_VALIDATOR=(
     [REMOTE_REPAIR_AFTER]=v_repair_after
     [BACKUP_KEEP]=v_backup_keep     [SSH_CONNECT_TIMEOUT]=v_ssh_timeout
     [STATUS_CACHE_TTL]=v_cache_ttl
+    [PROBE_USER]=v_probe_user       [PROBE_KEY]=v_probe_key
+    [PROBE_TARGET]=v_probe_target
 )
 declare -gA CFG_DEFAULT=(
     [FW_BACKEND]=auto [LOG_LEVEL]=info [DNS_INTERVAL]=300 [DNS_TIMEOUT]=5
@@ -57,10 +61,12 @@ declare -gA CFG_DEFAULT=(
     [ALLOW_PRIVATE_DEST]=no [FORWARD_COMPAT]=auto [MANAGE_IP_FORWARD]=yes
     [AUTO_RECOVERY]=yes [REMOTE_REPAIR]=yes [REMOTE_REPAIR_AFTER]=3
     [BACKUP_KEEP]=10 [SSH_CONNECT_TIMEOUT]=10 [STATUS_CACHE_TTL]=60
+    [PROBE_USER]="" [PROBE_KEY]="" [PROBE_TARGET]=""
 )
 CFG_KEYS=(FW_BACKEND LOG_LEVEL DNS_INTERVAL DNS_TIMEOUT DNS_BACKOFF_MAX HEALTH_INTERVAL HEALTH_PROBE
           ALLOW_PRIVATE_DEST FORWARD_COMPAT MANAGE_IP_FORWARD AUTO_RECOVERY REMOTE_REPAIR
-          REMOTE_REPAIR_AFTER BACKUP_KEEP SSH_CONNECT_TIMEOUT STATUS_CACHE_TTL)
+          REMOTE_REPAIR_AFTER BACKUP_KEEP SSH_CONNECT_TIMEOUT STATUS_CACHE_TTL
+          PROBE_USER PROBE_KEY PROBE_TARGET)
 
 v_backend()         { [[ "$1" == auto || "$1" == nftables || "$1" == iptables ]]; }
 v_loglevel()        { [[ "$1" =~ ^(debug|info|warning|error)$ ]]; }
@@ -73,6 +79,11 @@ v_backup_keep()     { is_int_range "$1" 1 100; }
 v_ssh_timeout()     { is_int_range "$1" 3 60; }
 v_cache_ttl()       { is_int_range "$1" 0 3600; }
 v_repair_after()    { is_int_range "$1" 1 100; }
+# Optional end-to-end probe: a tunnel account (key auth) on the endpoints and a
+# destination it may forward to. Without them, checks stop at the SSH banner.
+v_probe_user()      { [[ -z "$1" || ( "$1" =~ ^[a-z_][a-z0-9_.-]{0,31}$ && "$1" != root ) ]]; }
+v_probe_key()       { [[ -z "$1" ]] || is_key_path "$1"; }
+v_probe_target()    { [[ -z "$1" ]] && return 0; [[ "$1" == *:* ]] || return 1; { is_ipv4 "${1%:*}" || is_domain "${1%:*}"; } && is_port "${1##*:}"; }
 
 cfg_get() { local k="$1"; if [[ -v "CFG[$k]" ]]; then printf '%s' "${CFG[$k]}"; else printf '%s' "${CFG_DEFAULT[$k]:-}"; fi; }
 
@@ -162,7 +173,7 @@ endpoint_del_index() {
 # ---------------------------------------------------------------------------
 declare -gA EPC=()
 declare -gA EPC_VALIDATOR=(
-    [LISTEN]=v_listen_addr       [ALLOW_GROUPS]=v_namelist  [ALLOW_USERS]=v_namelist
+    [LISTEN]=v_listen_addr       [USE_PAM]=is_yesno
     [PASSWORD_AUTH]=is_yesno     [SESSION_MODE]=v_session_mode
     [PERMIT_OPEN]=v_permit_open  [ALLOWED_SOURCES]=v_sources
     [BLOCK_PRIVATE_EGRESS]=is_yesno [MAX_STARTUPS]=v_max_startups
@@ -171,12 +182,12 @@ declare -gA EPC_VALIDATOR=(
     [FIREWALL]=v_fw_mode
 )
 declare -gA EPC_DEFAULT=(
-    [LISTEN]="*" [ALLOW_GROUPS]=sshtunnel [ALLOW_USERS]="" [PASSWORD_AUTH]=no
+    [LISTEN]="*" [USE_PAM]=yes [PASSWORD_AUTH]=no
     [SESSION_MODE]=deny [PERMIT_OPEN]=any [ALLOWED_SOURCES]="" [BLOCK_PRIVATE_EGRESS]=yes
     [MAX_STARTUPS]=10:30:60 [CLIENT_ALIVE_INTERVAL]=30 [LOGIN_GRACE]=30 [MAX_AUTH_TRIES]=3
     [SSH_LOG_LEVEL]=INFO [FIREWALL]=auto
 )
-EPC_KEYS=(LISTEN ALLOW_GROUPS ALLOW_USERS PASSWORD_AUTH SESSION_MODE PERMIT_OPEN ALLOWED_SOURCES
+EPC_KEYS=(LISTEN USE_PAM PASSWORD_AUTH SESSION_MODE PERMIT_OPEN ALLOWED_SOURCES
           BLOCK_PRIVATE_EGRESS MAX_STARTUPS CLIENT_ALIVE_INTERVAL LOGIN_GRACE MAX_AUTH_TRIES SSH_LOG_LEVEL FIREWALL)
 
 v_fw_mode()      { [[ "$1" == auto || "$1" == no ]]; }
@@ -186,11 +197,6 @@ v_alive()        { is_int_range "$1" 0 3600; }
 v_login_grace()  { is_int_range "$1" 5 600; }
 v_auth_tries()   { is_int_range "$1" 1 10; }
 v_ssh_loglevel() { [[ "$1" =~ ^(QUIET|FATAL|ERROR|INFO|VERBOSE)$ ]]; }
-v_namelist() {
-    local s x; [[ -z "$1" ]] && return 0
-    IFS=',' read -r -a s <<<"$1"; (( ${#s[@]} <= 32 )) || return 1
-    for x in "${s[@]}"; do [[ "$x" =~ ^[a-z_][a-z0-9_.-]{0,31}$ && "$x" != root ]] || return 1; done
-}
 v_max_startups() {
     [[ "$1" =~ ^([0-9]{1,4})(:([0-9]{1,3}):([0-9]{1,5}))?$ ]] || return 1
     [[ -z "${BASH_REMATCH[2]}" ]] && return 0
