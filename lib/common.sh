@@ -23,6 +23,12 @@ SSHM_KNOWN_HOSTS="$SSHM_ETC/known_hosts"  # pinned foreign admin host keys
 SSHM_STATE_DIR="$SSHM_VAR/state"
 SSHM_BACKUP_DIR="$SSHM_VAR/backups"
 SSHM_VERSIONS_DIR="$SSHM_VAR/versions"
+# Stored code snapshots (VERSION-TIMESTAMP), newest first by their timestamp, not by version.
+versions_newest_first() {
+    [[ -d "$SSHM_VERSIONS_DIR" ]] || return 0
+    local d; for d in "$SSHM_VERSIONS_DIR"/*-*; do [[ -d "$d" ]] && { d="${d##*/}"; printf '%s %s\n' "${d##*-}" "$d"; }; done \
+        | sort -r -k1,1 | cut -d' ' -f2
+}
 SSHM_LOCK="$SSHM_RUN/ssh-manager.lock"
 
 SSHM_NFT_TABLE="ssh_manager"          # nft table (family ip)

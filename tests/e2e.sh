@@ -125,8 +125,9 @@ T_restrictions() {
     out="$(CL timeout 8 "${SSHC[@]}" -i "$LAB/admin_key" -p 5566 -N root@10.10.1.1 2>&1)"
     [[ $? -ne 0 ]] && pass "root refused on tunnel port" || fail "root: $out"
     if command -v sshpass >/dev/null; then
-        out="$(CL timeout 8 sshpass -p Tunnel-Pass-123 ssh -F /dev/null -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PubkeyAuthentication=no -p 5566 -N tuser@10.10.1.1 2>&1)"
-        [[ $? -ne 0 ]] && pass "password authentication disabled by default" || fail "password auth: $out"
+        check "password authentication enabled by default on a fresh install" fwd_pw tuser Tunnel-Pass-123 5566 10.10.4.2 80
+        check "password protections: MaxAuthTries 3, no empty passwords, root refused" bash -c "c=\$(sshd -T -f /etc/sshm-endpoint/sshd_config -C user=tuser,host=x,addr=1.2.3.4); grep -qx 'maxauthtries 3' <<<\"\$c\" && grep -qx 'permitemptypasswords no' <<<\"\$c\" && grep -qx 'permitrootlogin no' <<<\"\$c\""
+        checknot "root password login refused on the tunnel port" fwd_pw root x 5566 10.10.4.2 80
     else skip "sshpass not installed"; fi
     check "sshd -T: agent/X11/tunnel/tty disabled" bash -c "sshd -T -f /etc/sshm-endpoint/sshd_config -C user=tuser,host=x,addr=1.2.3.4 | grep -Eqx 'allowagentforwarding no' && sshd -T -f /etc/sshm-endpoint/sshd_config | grep -Eqx 'x11forwarding no' && sshd -T -f /etc/sshm-endpoint/sshd_config | grep -Eqx 'permittty no' && sshd -T -f /etc/sshm-endpoint/sshd_config | grep -Eqx 'permittunnel no' && sshd -T -f /etc/sshm-endpoint/sshd_config | grep -Eqx 'allowtcpforwarding local'"
     # PermitOpen restriction (destination allow-list) pushed from the controller.
@@ -178,6 +179,7 @@ T_accounts() {
     check "account usable again after the expiry is lifted" fwd_as "$u" "$LAB/new_key" 5566 10.10.4.2 80
     if command -v sshpass >/dev/null; then
         echo "$u:New-Acct-Pass-77" | chpasswd
+        check "PASSWORD_AUTH=no applied remotely from the controller" SM endpoint set foreign1 PASSWORD_AUTH no
         checknot "password login refused while PASSWORD_AUTH=no" fwd_pw "$u" New-Acct-Pass-77 5566 10.10.4.2 80
         check "PASSWORD_AUTH=yes applied remotely from the controller" SM endpoint set foreign1 PASSWORD_AUTH yes
         check "new account tunnels with its existing password" fwd_pw "$u" New-Acct-Pass-77 5566 10.10.4.2 80
@@ -186,9 +188,8 @@ T_accounts() {
         checknot "locked account (usermod -L): password login refused" fwd_pw "$u" New-Acct-Pass-77 5566 10.10.4.2 80
         usermod -U "$u"
         checknot "root password login still refused" fwd_pw root x 5566 10.10.4.2 80
-        SM endpoint set foreign1 PASSWORD_AUTH no >/dev/null 2>&1
-        checknot "PASSWORD_AUTH=no restored" fwd_pw "$u" New-Acct-Pass-77 5566 10.10.4.2 80
         usermod -p '!' "$u"
+        checknot "password removed by the account system: password login refused" fwd_pw "$u" New-Acct-Pass-77 5566 10.10.4.2 80
     else skip "sshpass not installed: password tests"; fi
     # USE_PAM=no: sshd's own shadow check (locked '!' accounts refused).
     check "USE_PAM=no applied" SM endpoint set foreign1 USE_PAM no
@@ -761,16 +762,240 @@ T_audit() {
     checknot "f3 gone" grep -q '^f3 ' "$LAB/ctl/etc/endpoints.conf"
 }
 
+# --- one-operation edits (CLI used by the menu) -------------------------------------------------
+tport_of() { awk -v n="$1" '$1==n {print $3}' "$LAB/ctl/etc/endpoints.conf"; }
+lport_of() { awk -v n="$1" '$1==n {print $4}' "$LAB/ctl/etc/tunnels.conf"; }
+T_edit() {
+    : >"$LAB/edit.log"
+    check "edit: add managed tunnel e1 (5620 -> foreign1:9620)" SMQ tunnel add e1 --port 5620 --endpoint foreign1 --dest-port 9620
+    check "edit: incoming port + destination port + DNS interval in ONE operation" SMQ tunnel edit e1 --port 5621 --dest-port 9621 --dns-interval 120
+    check "edit: stored as one consistent definition" grep -Eq '^e1 tcp \* 5621 @foreign1 9621 yes 120$' "$LAB/ctl/etc/tunnels.conf"
+    check "edit: foreign server reconfigured automatically (9621 open, 9620 closed)" bash -c "$(declare -f fl); fl 9621 && ! fl 9620"
+    check "edit: NAT follows (10.10.2.2:9621)" nat_to '10.10.2.2:9621'
+    check "edit: tunnel works on the new ports" fwd_ok 5621 10.10.4.2 80
+    checknot "old incoming port 5620 closed" banner_via 5620
+    local before; before="$(cat "$LAB/ctl/etc/tunnels.conf")"
+    checknot "edit: invalid value refused" SMQ tunnel edit e1 --port 5622 --dest-port 99999
+    check "edit: refused edit changed nothing" test "$before" == "$(cat "$LAB/ctl/etc/tunnels.conf")"
+    checknot "edit: --endpoint together with --dest refused" SMQ tunnel edit e1 --endpoint foreign1 --dest 10.10.4.2
+    check "edit: managed -> plain destination (NAT only) in one operation" SMQ tunnel edit e1 --dest 10.10.4.2 --dest-port 80
+    check "edit: plain destination reachable" CL bash -c "$(declare -f http_get); [[ \$(http_get 10.10.1.1 5621) == hello-from-web ]]"
+    check "edit: unused foreign port 9621 closed on the foreign server" bash -c "$(declare -f fl); ! fl 9621"
+    check "edit: plain -> managed again" SMQ tunnel edit e1 --endpoint foreign1
+    check "edit: tunnel works through foreign1's tunnel port" fwd_ok 5621 10.10.4.2 80
+    check "edit: delete e1" SMYQ tunnel delete e1
+    # Foreign server: one edit, steps applied and verified in order.
+    local tp; tp="$(tport_of foreign1)"; local mp; mp="$(lport_of main)"
+    check "endpoint edit: nothing to change is a no-op" SMQ endpoint edit foreign1 --admin-port 22 --user sshmadmin
+    check "endpoint edit: dedicated tunnel port $tp -> 9450 (coordinated)" SMQ endpoint edit foreign1 --tunnel-port 9450
+    check "endpoint edit: main tunnel works on 9450" fwd_ok "$mp" 10.10.4.2 80
+    checknot "endpoint edit: unreachable admin port refused" SMQ endpoint edit foreign1 --admin-port 2299
+    check "endpoint edit: refused admin port not saved" grep -q '^foreign1 10.10.2.2 9450 22 ' "$LAB/ctl/etc/endpoints.conf"
+    check "endpoint edit: tunnel port back to $tp" SMQ endpoint edit foreign1 --tunnel-port "$tp"
+    check "endpoint edit: main tunnel works again" fwd_ok "$mp" 10.10.4.2 80
+}
+
+# --- interactive menu ----------------------------------------------------------------------------
+menu_in() { printf "$1" | I PATH="$LAB/fakessh:$PATH" "$LAB/ctl/bin/ssh-manager" menu; }
+tnum() { awk -v n="$1" '!/^[[:space:]]*(#|$)/ {k++} $1==n {print k}' "$LAB/ctl/etc/tunnels.conf"; }
+T_menu() {
+    mkdir -p "$LAB/fakessh"; : >"$LAB/ssh-calls.log"
+    printf '#!/bin/sh\necho "$*" >>%s\nexec /usr/bin/ssh "$@"\n' "$LAB/ssh-calls.log" >"$LAB/fakessh/ssh"; chmod +x "$LAB/fakessh/ssh"
+    menu_in '8\n' >"$LAB/menu.out" 2>&1
+    check "menu: 8 main items (Manage Tunnels ... Exit)" bash -c "grep -q ' 1) Manage Tunnels' $LAB/menu.out && grep -q ' 2) Manage Foreign Servers' $LAB/menu.out && grep -q ' 5) Update SSH Manager' $LAB/menu.out && grep -q ' 6) Advanced Settings' $LAB/menu.out && grep -q ' 8) Exit' $LAB/menu.out"
+    check "menu header: version, service, tunnels, connectivity, auto-recovery" bash -c "grep -q 'SSH MANAGER v$(cat "$REPO/VERSION")' $LAB/menu.out && grep -q 'Service *:' $LAB/menu.out && grep -q 'Tunnels *: [0-9]* active' $LAB/menu.out && grep -q 'Connectivity *:' $LAB/menu.out && grep -q 'Auto-recovery : enabled' $LAB/menu.out"
+    check "menu header: incoming port -> destination listed" grep -Eq "main +0\.0\.0\.0:$(lport_of main)/tcp -> 10\.10\.2\.2:[0-9]+" "$LAB/menu.out"
+    menu_in '1\n1\n0\n6\n1\n0\n2\n0\n3\n0\n5\n0\n9\n0\n0\n2\n0\n8\n' >"$LAB/menu2.out" 2>&1
+    check "menu: opening menus, headers and lists made NO SSH connection" test ! -s "$LAB/ssh-calls.log"
+    check "menu: Advanced Settings submenus reachable" bash -c "grep -q 'Advanced Settings' $LAB/menu2.out && grep -q 'Remote helper maintenance' $LAB/menu2.out"
+    menu_in '4\n2\n0\n8\n' >"$LAB/menu2b.out" 2>&1
+    check "menu: quick check uses no management connection (only optional tunnel probes)" bash -c "grep -q 'Forwarding rules' $LAB/menu2b.out && ! grep -q mgmt_ed25519 $LAB/ssh-calls.log"
+    menu_in '1\n2\nmt1\n5630\n2\n10.10.4.2\n80\n0\n8\n' >"$LAB/menu3.out" 2>&1
+    check "menu: add tunnel (plain destination)" grep -q '^mt1 tcp \* 5630 10.10.4.2 80 yes' "$LAB/ctl/etc/tunnels.conf"
+    check "menu: added tunnel forwards" CL bash -c "$(declare -f http_get); [[ \$(http_get 10.10.1.1 5630) == hello-from-web ]]"
+    menu_in "1\n3\n$(tnum mt1)\n5631\n\n\n\n\n\n0\n8\n" >"$LAB/menu4.out" 2>&1
+    check "menu: edit form changes only what was typed (port 5630 -> 5631)" grep -q '^mt1 tcp \* 5631 10.10.4.2 80 yes -' "$LAB/ctl/etc/tunnels.conf"
+    check "menu: edited tunnel forwards" CL bash -c "$(declare -f http_get); [[ \$(http_get 10.10.1.1 5631) == hello-from-web ]]"
+    menu_in "1\n4\n$(tnum mt1)\n0\n8\n" >/dev/null 2>&1
+    check "menu: disable tunnel" grep -q '^mt1 .* no -$' "$LAB/ctl/etc/tunnels.conf"
+    menu_in "1\n4\n$(tnum mt1)\n0\n8\n" >/dev/null 2>&1
+    check "menu: enable tunnel" grep -q '^mt1 .* yes -$' "$LAB/ctl/etc/tunnels.conf"
+    menu_in "1\n5\n$(tnum mt1)\ny\n0\n8\n" >"$LAB/menu6.out" 2>&1
+    check "menu: delete tunnel (after confirmation)" bash -c "! grep -q '^mt1 ' $LAB/ctl/etc/tunnels.conf"
+    : >"$LAB/ssh-calls.log"
+    menu_in '2\n4\n1\n0\n8\n' >"$LAB/menu5.out" 2>&1
+    check "menu: foreign server connection test runs on request (SSH used only then)" bash -c "grep -qi 'foreign1' $LAB/menu5.out && test -s $LAB/ssh-calls.log"
+}
+
+# --- automatic GitHub updates (local repository standing in for github.com) --------------------
+GH="$LAB/gh"
+gc() { git -C "$GH/work" -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false -c gpg.ssh.program=ssh-keygen "$@"; }
+publish() { gc add -A >/dev/null && gc commit -q -m "$1" "${@:2}" && gc push -q -f "$GH/ssh-manager.git" HEAD:stable-2x 2>/dev/null; }
+setver() { echo "$1" >"$GH/work/VERSION"; }
+cur_ver() { I "$LAB/ctl/bin/ssh-manager" version | awk '{print $2}'; }
+T_ghupdate() {
+    local cur; cur="$(cat "$REPO/VERSION")"
+    local vbase="${cur%.*}" p="${cur##*.}"
+    local v1="$vbase.$((p+1))" v2="$vbase.$((p+2))" v3="$vbase.$((p+3))" v4="$vbase.$((p+4))"
+    rm -rf "$GH"; mkdir -p "$GH"
+    git init -q --bare -b stable-2x "$GH/ssh-manager.git"
+    cp -a "$REPO" "$GH/work"; rm -rf "$GH/work/.git" "$GH/work/tests"
+    git -C "$GH/work" init -q -b stable-2x
+    setver "$v1"
+    { echo "# Changelog"; echo; echo "## $v1: test release"; echo "### Added"; echo "* Update manager regression marker"; echo
+      sed 1,2d "$REPO/CHANGELOG.md"; } >"$GH/work/CHANGELOG.md"
+    publish "release $v1"
+    local url="file://$GH/ssh-manager.git" sig_before
+    check "update source set to the test repository" SMQ config set UPDATE_REPO "$url"
+    checknot "non-GitHub update source refused" SMQ config set UPDATE_REPO https://evil.example.com/ssh-manager
+    checknot "plain-http GitHub URL refused" SMQ config set UPDATE_REPO http://github.com/morteza8403/ssh-manager
+    SM update check >"$LAB/ghu1.out" 2>&1; local rc=$?
+    check "update check: exit 0" test "$rc" == 0
+    check "update check: default branch detected dynamically (stable-2x, not main)" grep -q "default branch 'stable-2x'" "$LAB/ghu1.out"
+    check "update check: update available $cur -> $v1" grep -q "Update available: $cur -> $v1" "$LAB/ghu1.out"
+    check "update check: concise changelog shown" grep -q 'Update manager regression marker' "$LAB/ghu1.out"
+    check "update check: signature status reported" grep -q 'not independently signed' "$LAB/ghu1.out"
+    check "update check installs nothing" test "$(cur_ver)" == "$cur"
+    printf 'n\n' | SM update >/dev/null 2>&1
+    check "update without confirmation installs nothing" test "$(cur_ver)" == "$cur"
+    sig_before="$(cat "$LAB/ctl/etc/tunnels.conf" "$LAB/ctl/etc/endpoints.conf" "$LAB/ctl/etc/keys/mgmt_ed25519" "$LAB/ctl/etc/known_hosts" "$LAB/ctl/etc/endpoints.d/"*.conf | sha256sum)"
+    local mp; mp="$(lport_of main)"
+    if SMY update >"$LAB/ghu2.out" 2>&1; then pass "confirmed update from GitHub installs $v1"; else fail "GitHub update"; tail -n 20 "$LAB/ghu2.out"; fi
+    check "version is now $v1" test "$(cur_ver)" == "$v1"
+    check "tunnels, endpoints, settings, keys and pins preserved" test "$sig_before" == "$(cat "$LAB/ctl/etc/tunnels.conf" "$LAB/ctl/etc/endpoints.conf" "$LAB/ctl/etc/keys/mgmt_ed25519" "$LAB/ctl/etc/known_hosts" "$LAB/ctl/etc/endpoints.d/"*.conf | sha256sum)"
+    check "installed commit and branch recorded" bash -c "grep -qx 'commit=$(gc rev-parse HEAD)' $LAB/ctl/lib/SOURCE && grep -qx 'branch=stable-2x' $LAB/ctl/lib/SOURCE && grep -qx 'origin=github' $LAB/ctl/lib/SOURCE"
+    check "configuration backed up before the update" bash -c "ls $LAB/ctl/var/backups | grep -q pre-update"
+    check "helper compatibility checked after the update" grep -q 'Foreign server helpers' "$LAB/ghu2.out"
+    check "forwarding intact after the update" fwd_ok "$mp" 10.10.4.2 80
+    SM update check >"$LAB/ghu3.out" 2>&1
+    check "update check: up to date" grep -q 'up to date' "$LAB/ghu3.out"
+    # Downgrade published upstream: never installed.
+    setver "$cur"; publish "older"
+    SMY update >"$LAB/ghu4.out" 2>&1
+    check "older upstream version refused (no silent downgrade)" bash -c "grep -q OLDER $LAB/ghu4.out && [[ \$($(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") version) == 'ssh-manager $v1' ]]"
+    # Broken code upstream: refused before anything is changed.
+    setver "$v2"; echo 'if then (' >>"$GH/work/lib/ops.sh"; publish "broken syntax"
+    SMY update >"$LAB/ghu5.out" 2>&1; rc=$?
+    check "tree with a syntax error refused" bash -c "[[ $rc != 0 ]] && grep -q 'Syntax check failed' $LAB/ghu5.out"
+    check "nothing changed after the refused update" test "$(cur_ver)" == "$v1"
+    cp "$REPO/lib/ops.sh" "$GH/work/lib/ops.sh"
+    # Wrong checksum list.
+    (cd "$GH/work" && find bin lib -type f -print0 | xargs -0 sha256sum >SHA256SUMS); echo '# x' >>"$GH/work/lib/menu.sh"; publish "bad sums"
+    SMY update >"$LAB/ghu6.out" 2>&1
+    check "SHA256SUMS mismatch refused" bash -c "grep -q 'SHA256SUMS' $LAB/ghu6.out && [[ \$($(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") version) == 'ssh-manager $v1' ]]"
+    rm -f "$GH/work/SHA256SUMS"; sed -i '$d' "$GH/work/lib/menu.sh"
+    # Symlink in the tree.
+    ln -s /etc/shadow "$GH/work/lib/evil"; publish "symlink"
+    SMY update >"$LAB/ghu7.out" 2>&1
+    check "tree with a symlink refused" bash -c "grep -q 'symlinks' $LAB/ghu7.out && [[ \$($(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") version) == 'ssh-manager $v1' ]]"
+    rm -f "$GH/work/lib/evil"
+    # Signatures.
+    publish "unsigned $v2"
+    check "UPDATE_SIGNED=required set" SMQ config set UPDATE_SIGNED required
+    SMY update >"$LAB/ghu8.out" 2>&1
+    check "required signature, no trusted key configured: refused" bash -c "grep -q 'no trusted signing key' $LAB/ghu8.out && [[ \$($(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") version) == 'ssh-manager $v1' ]]"
+    rm -f "$LAB/sign_key" "$LAB/sign_key.pub"; ssh-keygen -q -t ed25519 -N '' -C release -f "$LAB/sign_key"
+    printf 'release@test namespaces="git" %s\n' "$(cut -d' ' -f1,2 "$LAB/sign_key.pub")" >"$LAB/ctl/etc/update-signers"
+    SMY update >"$LAB/ghu9.out" 2>&1
+    check "trusted key configured: unsigned commit refused" bash -c "grep -q 'not signed by a trusted key' $LAB/ghu9.out && [[ \$($(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") version) == 'ssh-manager $v1' ]]"
+    rm -f "$LAB/other_key" "$LAB/other_key.pub"; ssh-keygen -q -t ed25519 -N '' -f "$LAB/other_key"
+    echo "# re-sign" >>"$GH/work/README.md"
+    gc add -A; gc -c gpg.format=ssh -c user.signingkey="$LAB/other_key" commit -q -S -m "signed by other"; gc push -q -f "$GH/ssh-manager.git" HEAD:stable-2x
+    SMY update >"$LAB/ghu10.out" 2>&1
+    check "commit signed by an untrusted key refused" test "$(cur_ver)" == "$v1"
+    echo "# re-sign 2" >>"$GH/work/README.md"; gc add -A
+    gc -c gpg.format=ssh -c user.signingkey="$LAB/sign_key" commit -q -S -m "signed $v2"; gc push -q -f "$GH/ssh-manager.git" HEAD:stable-2x
+    if SMY update >"$LAB/ghu11.out" 2>&1; then pass "commit signed by the trusted key installed ($v2)"; else fail "signed update"; tail -n 15 "$LAB/ghu11.out"; fi
+    check "signature recorded as verified" bash -c "grep -q 'Signature : verified' $LAB/ghu11.out && grep -qx 'signed=verified' $LAB/ctl/lib/SOURCE"
+    rm -f "$LAB/ctl/etc/update-signers"; SMQ config set UPDATE_SIGNED auto
+    # A version that installs but fails its post-install checks: automatic rollback.
+    setver "$v3"; sed -i 's/version|--version) echo "ssh-manager $SSHM_VERSION"/version|--version) echo "ssh-manager broken"/' "$GH/work/bin/ssh-manager"; publish "fails post-verify"
+    sig_before="$(cat "$LAB/ctl/etc/tunnels.conf" "$LAB/ctl/etc/endpoints.conf" | sha256sum)"
+    SMY update >"$LAB/ghu12.out" 2>&1; rc=$?
+    check "failed post-install check: exit 10 (rolled back)" test "$rc" == 10
+    check "automatic rollback restored $v2" test "$(cur_ver)" == "$v2"
+    check "configuration unchanged after automatic rollback" test "$sig_before" == "$(cat "$LAB/ctl/etc/tunnels.conf" "$LAB/ctl/etc/endpoints.conf" | sha256sum)"
+    check "forwarding intact after automatic rollback" fwd_ok "$mp" 10.10.4.2 80
+    cp "$REPO/bin/ssh-manager" "$GH/work/bin/ssh-manager"
+    # Manual rollback steps back through stored versions.
+    check "update rollback (manual) -> $v1" bash -c "$(printf '%q ' ip netns exec sm-iran env $ENVS SSHM_ASSUME_YES=1 "$LAB/ctl/bin/ssh-manager") update rollback >/dev/null 2>&1 && [[ \$($(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") version) == 'ssh-manager $v1' ]]"
+    check "forwarding intact after manual rollback" fwd_ok "$mp" 10.10.4.2 80
+    # Unreachable / unverifiable source.
+    SMQ config set UPDATE_REPO "file://$GH/missing.git"
+    SM update check >"$LAB/ghu13.out" 2>&1; rc=$?
+    check "unreachable update source: aborted with an explanation (exit 11)" bash -c "[[ $rc == 11 ]] && grep -q 'Cannot reach the update source' $LAB/ghu13.out"
+    git init -q --bare "$GH/nohead.git"; git -C "$GH/nohead.git" symbolic-ref HEAD refs/heads/none
+    SMQ config set UPDATE_REPO "file://$GH/nohead.git"
+    SM update check >"$LAB/ghu14.out" 2>&1; rc=$?
+    check "default branch cannot be determined: aborted safely" bash -c "[[ $rc != 0 ]] && grep -qi 'default branch' $LAB/ghu14.out"
+    check "nothing installed by the aborted checks" test "$(cur_ver)" == "$v1"
+    SMQ config set UPDATE_REPO https://github.com/morteza8403/ssh-manager
+    # Back to the version under test.
+    check "reinstall the version under test" I SSHM_ASSUME_YES=1 bash "$REPO/install.sh" --upgrade --no-deps
+    check "version under test active again ($cur)" test "$(cur_ver)" == "$cur"
+    : "$v4"
+}
+
+# --- foreign server helper compatibility --------------------------------------------------------
+T_helpers() {
+    local h=/usr/local/sbin/sshm-remote; cp -p "$h" "$LAB/helper.bak"
+    sed -i 's/^VERSION="[0-9.]*"/VERSION="2.0.0"/' "$h"
+    SM update helpers </dev/null >"$LAB/helpers1.out" 2>&1
+    check "outdated helper detected (UPGRADE REQUIRED)" grep -q 'foreign1 *helper 2.0.0 - UPGRADE REQUIRED' "$LAB/helpers1.out"
+    check "current helper on foreign2 reported up to date" grep -q 'foreign2 *helper .* up to date' "$LAB/helpers1.out"
+    check "the fix is explained (authorized re-enrolment)" grep -q 'endpoint enroll foreign1' "$LAB/helpers1.out"
+    checknot "coordinated change refused while the helper is too old" SMQ endpoint set foreign1 MAX_AUTH_TRIES 4
+    check "update helpers --enroll upgrades it with the administrator's key" SMYQ update helpers --enroll --boot-key "$LAB/admin_key"
+    check "helper version current again" bash -c "ip netns exec sm-foreign $h version | grep -qx 'sshm-remote $(sed -n 's/^VERSION="\([0-9.]*\)"/\1/p' "$REPO/remote/sshm-remote")'"
+    check "forwarding intact after the helper upgrade" fwd_ok "$(lport_of main)" 10.10.4.2 80
+    SM update helpers </dev/null >"$LAB/helpers2.out" 2>&1
+    check "all helpers up to date" bash -c "! grep -q 'UPGRADE' $LAB/helpers2.out"
+}
+
+# --- migration from 2.0.1 (the real previous release) -------------------------------------------
+T_migration() {
+    local old="$LAB/v201" new="$LAB/v-new" cur; cur="$(cat "$REPO/VERSION")"
+    rm -rf "$old" "$new"; mkdir -p "$old"
+    git -C "$REPO" archive e408882 2>/dev/null | tar -x -C "$old" || { skip "release 2.0.1 not in git history"; return; }
+    check "downgrade the lab to the real 2.0.1 release" I SSHM_ASSUME_YES=1 bash "$old/install.sh" --upgrade --no-deps
+    check "running 2.0.1" test "$(cur_ver)" == 2.0.1
+    # Administrator-selected settings made with 2.0.1.
+    SMQ config set DNS_INTERVAL 600; SMQ config set HEALTH_INTERVAL 120
+    SMQ endpoint set foreign1 MAX_AUTH_TRIES 4
+    check "2.0.1: settings stored" bash -c "grep -qx MAX_AUTH_TRIES=4 $LAB/ctl/etc/endpoints.d/foreign1.conf && grep -qx DNS_INTERVAL=600 $LAB/ctl/etc/ssh-manager.conf"
+    # An endpoint file written before PASSWORD_AUTH existed / with the old default left implicit.
+    sed -i '/^PASSWORD_AUTH=/d' "$LAB/ctl/etc/endpoints.d/foreign2.conf"
+    local mp sig; mp="$(lport_of main)"
+    sig="$(cat "$LAB/ctl/etc/tunnels.conf" "$LAB/ctl/etc/endpoints.conf" "$LAB/ctl/etc/keys/mgmt_ed25519" "$LAB/ctl/etc/known_hosts" | sha256sum)"
+    # A long-lived tunnel connection that must survive the migration.
+    CL bash -c '"$@" -N -L 42300:10.10.4.2:80 tuser@10.10.1.1 & echo $! >'"$LAB"'/mig.pid' _ "${SSHC[@]}" -i "$LAB/tuser_key" -p "$mp"
+    sleep 1.5
+    cp -a "$REPO" "$new"; rm -rf "$new/.git"
+    (cd "$new" && find bin lib remote systemd install.sh uninstall.sh VERSION -type f -print0 | xargs -0 sha256sum >SHA256SUMS)
+    if SMY update "$new" >"$LAB/mig.out" 2>&1; then pass "2.0.1's own update command installs $cur"; else fail "2.0.1 -> $cur"; tail -n 20 "$LAB/mig.out"; fi
+    check "running $cur" test "$(cur_ver)" == "$cur"
+    check "tunnels, endpoints, keys and host-key pins unchanged" test "$sig" == "$(cat "$LAB/ctl/etc/tunnels.conf" "$LAB/ctl/etc/endpoints.conf" "$LAB/ctl/etc/keys/mgmt_ed25519" "$LAB/ctl/etc/known_hosts" | sha256sum)"
+    check "administrator-selected settings kept (DNS 600, health 120, MaxAuthTries 4)" bash -c "grep -qx DNS_INTERVAL=600 $LAB/ctl/etc/ssh-manager.conf && grep -qx HEALTH_INTERVAL=120 $LAB/ctl/etc/ssh-manager.conf && grep -qx MAX_AUTH_TRIES=4 $LAB/ctl/etc/endpoints.d/foreign1.conf"
+    check "existing endpoint keeps its old implicit default (PASSWORD_AUTH=no pinned)" grep -qx PASSWORD_AUTH=no "$LAB/ctl/etc/endpoints.d/foreign2.conf"
+    check "new settings get their defaults (update source, signature policy)" bash -c "c=\$($(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") config show); grep -qx 'UPDATE_REPO=https://github.com/morteza8403/ssh-manager' <<<\"\$c\" && grep -qx 'UPDATE_SIGNED=auto' <<<\"\$c\""
+    check "established tunnel connection survived the migration" CL bash -c "$(declare -f http_get); [[ \$(http_get 127.0.0.1 42300) == hello-from-web ]]"
+    kill "$(cat "$LAB/mig.pid")" 2>/dev/null
+    check "new tunnels work after the migration" fwd_ok "$mp" 10.10.4.2 80
+    check "configuration validates" SM config validate
+    check "doctor healthy after the migration" SM doctor
+    SMQ config set DNS_INTERVAL 300; SMQ config set HEALTH_INTERVAL 60; SMQ endpoint set foreign1 MAX_AUTH_TRIES 3
+}
+
 T_update() {
     local src="$LAB/upd-src"; rm -rf "$src"; cp -a "$REPO" "$src"; rm -rf "$src/.git"
-    local cur; cur="$(cat "$REPO/VERSION")"
-    echo "$cur.1" >"$src/VERSION"
+    local cur nv; cur="$(cat "$REPO/VERSION")"; nv="${cur%.*}.$(( ${cur##*.} + 50 ))"
+    echo "$nv" >"$src/VERSION"
     (cd "$src" && find bin lib remote systemd install.sh uninstall.sh VERSION -type f -print0 | xargs -0 sha256sum >SHA256SUMS)
-    check "update from verified source directory" SMY update "$src"
-    check "version updated to $cur.1" bash -c "$(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") version | grep -qx 'ssh-manager $cur.1'"
-    check "forwarding intact after update" fwd_ok 5577 10.10.4.2 80
+    check "offline update from verified source directory" SMY update from "$src"
+    check "version updated to $nv" bash -c "$(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") version | grep -qx 'ssh-manager $nv'"
+    check "forwarding intact after update" fwd_ok "$(lport_of main)" 10.10.4.2 80
     echo tampered >>"$src/lib/common.sh"
-    checknot "tampered source refused (checksum)" SMY update "$src"
+    checknot "tampered source refused (checksum; 2.0.x syntax)" SMY update "$src"
     tar -czf "$LAB/rel.tgz" -C "$LAB" upd-src
     checknot "tarball without --sha256 refused" SMY update "$LAB/rel.tgz"
     checknot "tarball with wrong sha256 refused" SMY update "$LAB/rel.tgz" --sha256 "$(printf '0%.0s' {1..64})"
@@ -788,8 +1013,8 @@ T_cli() {
     check "tunnel test" SM tunnel test main
     check "version" SM version
     check "full doctor (local + remote)" SM doctor
-    check "interactive menu opens and exits" bash -c "printf '1\n\n0\n' | $(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") menu"
-    check "menu: tunnel list via submenu" bash -c "printf '2\n1\n\n0\n0\n' | $(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") | grep -q 'main'"
+    check "interactive menu opens and exits (8 = Exit)" bash -c "printf '8\n' | $(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") menu"
+    check "menu: tunnel list via submenu" bash -c "printf '1\n1\n0\n8\n' | $(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") | grep -q 'main'"
     checknot "unknown command -> usage error" SM frobnicate
 }
 
@@ -826,12 +1051,15 @@ T_uninstall() {
 T_interactive_install() {
     rm -rf "$LAB/ctl"
     # Answers: incoming port, foreign host (domain), tunnel port, admin port,
-    # remote user, auth method (2 = key), key path, DNS interval, trust host key.
-    printf '5566\nf1.example.test\n\n\nsshmadmin\n2\n%s\n\nyes\n' "$LAB/admin_key" \
+    # remote user, auth method (2 = key), key path, trust host key. Nothing else is asked.
+    printf '5566\nf1.example.test\n\n\nsshmadmin\n2\n%s\nyes\n' "$LAB/admin_key" \
         | I bash "$REPO/install.sh" --no-deps --allow-private-dest >"$LAB/interactive.log" 2>&1
     check "interactive installer completes" grep -q 'Installation complete' "$LAB/interactive.log"
     check "host key fingerprint shown for confirmation" grep -q 'Compare with the server' "$LAB/interactive.log"
     check "endpoint stored by domain name" grep -q '^foreign1 f1.example.test 8443 22 sshmadmin ' "$LAB/ctl/etc/endpoints.conf"
+    checknot "installer does not ask for the DNS interval" grep -qi 'DNS monitoring interval' "$LAB/interactive.log"
+    check "defaults: DNS 300 s, health 60 s, recovery + remote repair on" bash -c "c=\$($(printf '%q ' ip netns exec sm-iran env $ENVS "$LAB/ctl/bin/ssh-manager") config show); grep -qx 'DNS_INTERVAL=300' <<<\"\$c\" && grep -qx 'HEALTH_INTERVAL=60' <<<\"\$c\" && grep -qx 'AUTO_RECOVERY=yes' <<<\"\$c\" && grep -qx 'REMOTE_REPAIR=yes' <<<\"\$c\""
+    check "defaults: new endpoint has password + PAM on, sessions denied" bash -c "grep -qx PASSWORD_AUTH=yes $LAB/ctl/etc/endpoints.d/foreign1.conf && grep -qx USE_PAM=yes $LAB/ctl/etc/endpoints.d/foreign1.conf && grep -qx SESSION_MODE=deny $LAB/ctl/etc/endpoints.d/foreign1.conf"
     check "tunnel through interactively configured setup" fwd_ok 5566 10.10.4.2 80
     check "uninstall again" SM uninstall --yes --purge-endpoints --no-archive
 }
@@ -856,7 +1084,7 @@ T_units() {
 }
 
 ALL=(T_units T_install T_dataplane T_restrictions T_accounts T_mgmt_security T_multi T_changes T_dest_ports T_endpoint_firewall T_dns T_recovery T_concurrency
-     T_firewall_safety T_inputs T_backup T_audit T_update T_cli T_legacy T_uninstall T_interactive_install)
+     T_firewall_safety T_inputs T_backup T_audit T_edit T_menu T_helpers T_migration T_ghupdate T_update T_cli T_legacy T_uninstall T_interactive_install)
 
 [[ "$(id -u)" -eq 0 ]] || { echo "run as root"; exit 2; }
 if [[ $# -gt 0 ]]; then SEL=("$@"); else SEL=("${ALL[@]}"); bash "$REPO/tests/topology.sh" up || exit 1; fi

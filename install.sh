@@ -86,10 +86,30 @@ install_deps() {
 snapshot_current() {
     [[ -f "$SSHM_LIB/VERSION" ]] || return 0
     local v d; v="$(cat "$SSHM_LIB/VERSION")"
-    d="$SSHM_VERSIONS_DIR/$v-$(date +%Y%m%d%H%M%S)"
+    d="$SSHM_VERSIONS_DIR/$v-$(date +%Y%m%d%H%M%S%N)"
     mkdir -p -m 0700 "$SSHM_VERSIONS_DIR"
     cp -a "$SSHM_LIB" "$d" && note "Previous version $v saved to $d (rollback: ssh-manager update rollback)."
-    ls -1 "$SSHM_VERSIONS_DIR" | sort | head -n -3 | while read -r old; do rm -rf -- "${SSHM_VERSIONS_DIR:?}/$old"; done
+    versions_newest_first | tail -n +4 | while read -r old; do rm -rf -- "${SSHM_VERSIONS_DIR:?}/$old"; done
+}
+
+# Where this code came from (shown by `ssh-manager update check`). A SOURCE file
+# written by the updater is kept; a git clone is described by its HEAD commit.
+write_source_info() {
+    local out="$1" url="" br="" c=""
+    if [[ -f "$SRC/SOURCE" ]]; then cp -p "$SRC/SOURCE" "$out"; return 0; fi
+    if [[ -e "$SRC/.git" ]] && have git; then
+        local -a g=(git -c safe.directory="$SRC" -C "$SRC")
+        c="$("${g[@]}" rev-parse --verify -q 'HEAD^{commit}' 2>/dev/null)"
+        br="$("${g[@]}" symbolic-ref -q --short HEAD 2>/dev/null)"
+        url="$("${g[@]}" config --get remote.origin.url 2>/dev/null)"
+        [[ "$c" =~ ^[0-9a-f]{40,64}$ ]] || return 0
+        # A modified working copy is not that commit.
+        [[ -z "$("${g[@]}" status --porcelain 2>/dev/null | head -n1)" ]] || return 0
+        [[ "$url" =~ ^[A-Za-z0-9._:/@+-]+$ ]] || url=-
+        [[ "$br" =~ ^[A-Za-z0-9._/-]+$ ]] || br=-
+        printf 'origin=git-clone\nurl=%s\nbranch=%s\ncommit=%s\nsigned=none\ninstalled=%s\n' "$url" "$br" "$c" "$(date +%Y-%m-%dT%H:%M:%S)" >"$out"
+    fi
+    return 0
 }
 
 install_files() {
@@ -97,6 +117,9 @@ install_files() {
     rm -rf -- "$stage"; mkdir -p "$stage"
     cp -a "$SRC/bin" "$SRC/lib" "$SRC/remote" "$SRC/systemd" "$SRC/VERSION" "$SRC/install.sh" "$SRC/uninstall.sh" "$stage/"
     [[ -d "$SRC/docs" ]] && cp -a "$SRC/docs" "$stage/"
+    [[ -d "$SRC/trust" ]] && cp -a "$SRC/trust" "$stage/"
+    [[ -f "$SRC/CHANGELOG.md" ]] && cp -a "$SRC/CHANGELOG.md" "$stage/"
+    write_source_info "$stage/SOURCE"
     chown -R root:root "$stage"; chmod -R go-w "$stage"
     chmod 0755 "$stage/bin/ssh-manager" "$stage/remote/sshm-remote" "$stage/remote/bootstrap.sh"
     # Swap directories (near-atomic; old tree removed only after success).
@@ -202,7 +225,9 @@ v_host() { is_ipv4 "$1" || is_domain "$1"; }
 initial_config() {
     local port host tport aport user dns auth bootkey="$OPT_BOOTKEY"
     echo
-    echo "${C_BLD}Initial configuration${C_RST}"
+    echo "${C_BLD}Initial configuration${C_RST} (everything not asked uses safe defaults; change it later"
+    echo "under Advanced Settings: TCP, automatic firewall backend, DNS check 300 s, health check 60 s,"
+    echo "automatic local + remote recovery with rollback, start at boot, configuration backups)"
     echo "Data plane   : SSH clients -> THIS server (incoming port) -> kernel NAT -> foreign dedicated tunnel port"
     echo "Control plane: THIS server -> foreign ADMINISTRATIVE SSH port (management only, on demand)"
     echo
@@ -225,7 +250,7 @@ initial_config() {
             echo "  2) existing private key"
             ask auth "Choice" "$([[ -n "$bootkey" ]] && echo 2 || echo 1)" v_any_12
             [[ "$auth" == 2 ]] && ask bootkey "Path to your private key" "${bootkey:-/root/.ssh/id_ed25519}" is_key_path
-            ask dns   "DNS monitoring interval in seconds" "${OPT_DNS:-300}" v_dns_interval
+            dns="${OPT_DNS:-300}"
         fi
         [[ "$tport" != "$aport" ]] || die "The dedicated tunnel port must differ from the administrative SSH port." "$E_VALIDATION"
     fi
@@ -277,6 +302,25 @@ drop_legacy_epc() {
     return 0
 }
 drop_legacy_epc
+
+# 2.1.0: new endpoints default to PASSWORD_AUTH=yes. Endpoints that already exist
+# keep the behaviour they were deployed with: a setting not written explicitly is
+# pinned to the old default, so an upgrade never changes authentication silently.
+pin_pre21_defaults() {
+    local name f
+    [[ -f "$SSHM_ENDPOINTS" ]] || return 0
+    while read -r name _; do
+        is_route_name "$name" || continue
+        f="${SSHM_EPD:-$SSHM_ETC/endpoints.d}/$name.conf"
+        if [[ ! -f "$f" ]]; then
+            install -d -m 0750 "$(dirname "$f")"; printf 'PASSWORD_AUTH=no\n' >"$f"; chmod 0640 "$f"
+        elif ! grep -q '^PASSWORD_AUTH=' "$f"; then
+            printf 'PASSWORD_AUTH=no\n' >>"$f"
+        fi
+    done <"$SSHM_ENDPOINTS"
+    return 0
+}
+pin_pre21_defaults
 
 if (( UPGRADE )); then
     [[ -f "$SSHM_CONF" ]] && { "$SSHM_BIN" config validate >/dev/null && SSHM_RECONCILE_REASON=change "$SSHM_BIN" reconcile --no-probe; } \

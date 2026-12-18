@@ -1,33 +1,102 @@
 #!/bin/bash
 # shellcheck shell=bash
 # =============================================================================
-# menu.sh - interactive hierarchical terminal menu (plain bash, no TUI deps).
-# Every action runs in a subshell: errors return to the menu, never exit it.
+# menu.sh - interactive terminal menu (plain bash, no TUI dependencies).
+#
+# * Every action runs in a subshell: an error returns to the menu, never exits it.
+# * Opening the menu or redrawing the header NEVER contacts a foreign server: the
+#   header is built from local configuration, the local service state and the
+#   health state cached by the reconcile timer. Remote operations run only when chosen.
+# * Everyday tasks are in the first levels; specialised remote operations are
+#   under Advanced Settings.
 # =============================================================================
 
-_hdr() {
-    [[ -t 1 ]] && printf '\e[H\e[2J'
-    local svc; svc="$(unit_state "$SSHM_MAIN_UNIT")"
-    [[ "$SSHM_NO_SYSTEMD" == 1 ]] && svc="$(desired_state)"
-    local en=0 i; tunnels_load >/dev/null 2>&1; endpoints_load >/dev/null 2>&1
-    for ((i=0;i<${#T_EN[@]};i++)); do [[ "${T_EN[i]}" == yes ]] && en=$((en+1)); done
-    printf '%s==============================================%s\n' "$C_CYN" "$C_RST"
-    printf '%s  SSH MANAGER v%s%s   %s\n' "$C_BLD" "$SSHM_VERSION" "$C_RST" "${1:-}"
-    printf '  Role: controller (Iran)   Service: %s\n' "$svc"
-    printf '  Active tunnels: %d   Foreign servers: %d\n' "$en" "${#E_NAME[@]}"
-    printf '%s==============================================%s\n' "$C_CYN" "$C_RST"
+# --- header (cached / local information only) ----------------------------------------------
+_svc_state() {
+    if [[ "$SSHM_NO_SYSTEMD" == 1 ]]; then
+        [[ "$(desired_state)" == running ]] && echo running || echo stopped
+    else
+        unit_state "$SSHM_MAIN_UNIT"
+    fi
 }
 
-# _choose VAR TITLE ITEM... ; VAR = selected number (0 = back/exit)
+# Remote connectivity, from the health state the reconcile timer last recorded.
+_conn_summary() {
+    local i h ts newest=0 ok=0 down=0 stopped=0 unknown=0 total=0
+    for ((i=0;i<${#T_NAME[@]};i++)); do
+        [[ "${T_EN[i]}" == yes ]] || continue
+        total=$((total+1))
+        h="$(vstate_get "t_${T_NAME[i]}" health)"; ts="$(vstate_get "t_${T_NAME[i]}" health_ts)"
+        [[ "$ts" =~ ^[0-9]+$ ]] && (( ts > newest )) && newest="$ts"
+        case "$h" in
+            ssh-banner|tcp) ok=$((ok+1)) ;;
+            down|no-ip) down=$((down+1)) ;;
+            endpoint-stopped) stopped=$((stopped+1)) ;;
+            *) unknown=$((unknown+1)) ;;
+        esac
+    done
+    (( total )) || { echo "no active tunnels"; return; }
+    (( ok + down + stopped )) || { echo "not checked yet (first check within $(cfg_get HEALTH_INTERVAL)s)"; return; }
+    local age; age="checked $(fmt_age "$newest")"
+    if (( down )); then echo "${C_RED}PROBLEM${C_RST}: $down of $total destination(s) unreachable ($age)"
+    elif (( stopped )); then echo "${C_YEL}$stopped stopped by administrator${C_RST}, $ok reachable ($age)"
+    elif (( unknown )); then echo "${C_GRN}OK${C_RST}: $ok reachable, $unknown not checked yet ($age)"
+    else echo "${C_GRN}OK${C_RST}: all $ok reachable ($age)"; fi
+}
+
+_recovery_summary() {
+    local s
+    if [[ "$(cfg_get AUTO_RECOVERY)" == yes ]]; then
+        s="enabled (local"; [[ "$(cfg_get REMOTE_REPAIR)" == yes ]] && s+=" + remote"; s+=", every $(cfg_get HEALTH_INTERVAL)s)"
+        if [[ "$SSHM_NO_SYSTEMD" != 1 ]]; then
+            [[ "$(unit_state "$SSHM_TIMER_UNIT")" == active ]] || s+=" ${C_YEL}[timer not active]${C_RST}"
+        fi
+    else
+        s="${C_YEL}disabled${C_RST}"
+    fi
+    echo "$s"
+}
+
+_hdr() {   # _hdr TITLE [full]
+    [[ -t 1 ]] && printf '\e[H\e[2J'
+    cfg_load >/dev/null 2>&1; tunnels_load >/dev/null 2>&1; endpoints_load >/dev/null 2>&1
+    local svc en=0 i; svc="$(_svc_state)"
+    for ((i=0;i<${#T_EN[@]};i++)); do [[ "${T_EN[i]}" == yes ]] && en=$((en+1)); done
+    printf '%s================================================================%s\n' "$C_CYN" "$C_RST"
+    printf '%s  SSH MANAGER v%s%s   %s\n' "$C_BLD" "$SSHM_VERSION" "$C_RST" "${1:-}"
+    if [[ "${2:-}" == full ]]; then
+        local sc="$C_GRN" boot=n/a
+        [[ "$svc" == running || "$svc" == active ]] || sc="$C_YEL"
+        if [[ "$SSHM_NO_SYSTEMD" != 1 ]]; then
+            if systemctl is-enabled --quiet "$SSHM_MAIN_UNIT" 2>/dev/null; then boot=yes; else boot=no; fi
+        fi
+        printf '  Service       : %s%s%s   (start at boot: %s)\n' "$sc" "$svc" "$C_RST" "$boot"
+        printf '  Tunnels       : %d active of %d   Foreign servers: %d\n' "$en" "${#T_NAME[@]}" "${#E_NAME[@]}"
+        local shown=0 host port st
+        for ((i=0;i<${#T_NAME[@]} && shown<6;i++)); do
+            read -r host port < <(tunnel_dest "$i") || { host="?"; port="?"; }
+            st=""; [[ "${T_EN[i]}" == yes ]] || st=" ${C_DIM}(disabled)${C_RST}"
+            printf '    %-12s %s:%s/%s -> %s:%s%s\n' "${T_NAME[i]}" "${T_LADDR[i]/\*/0.0.0.0}" "${T_LPORT[i]}" "${T_PROTO[i]}" "$host" "$port" "$st"
+            shown=$((shown+1))
+        done
+        (( ${#T_NAME[@]} > shown )) && printf '    ... %d more (Manage Tunnels -> List)\n' $(( ${#T_NAME[@]} - shown ))
+        printf '  Connectivity  : %s\n' "$(_conn_summary)"
+        printf '  Auto-recovery : %s\n' "$(_recovery_summary)"
+    fi
+    printf '%s================================================================%s\n' "$C_CYN" "$C_RST"
+}
+
+# _choose VAR TITLE ITEM...  -> VAR = selected number (0 = back)
+# The main menu lists "Exit" as its own last item instead of "0) Back".
 _choose() {
     local __v="$1" title="$2"; shift 2
-    local -a items=("$@") n
-    _hdr "$title"
-    local i; for ((i=0;i<${#items[@]};i++)); do printf '  %2d) %s\n' $((i+1)) "${items[i]}"; done
-    printf '   0) %s\n' "$( [[ "$title" == "Main menu" ]] && echo Exit || echo Back)"
+    local -a items=("$@"); local n i
+    if [[ "$title" == "Main menu" ]]; then _hdr "$title" full; else _hdr "$title"; fi
+    for ((i=0;i<${#items[@]};i++)); do printf '  %2d) %s\n' $((i+1)) "${items[i]}"; done
+    [[ "$title" == "Main menu" ]] || printf '   0) Back\n'
     while true; do
         read -r -p "Select: " n || { printf -v "$__v" 0; return; }
-        if [[ "$n" =~ ^[0-9]{1,2}$ ]] && (( n <= ${#items[@]} )); then printf -v "$__v" '%s' "$n"; return; fi
+        if [[ "$n" =~ ^[0-9]{1,2}$ ]] && (( 10#$n <= ${#items[@]} )); then printf -v "$__v" '%s' "$((10#$n))"; return; fi
         echo "Enter a number between 0 and ${#items[@]}."
     done
 }
@@ -35,19 +104,22 @@ _choose() {
 _run() { ( "$@" ); local rc=$?; (( rc == 0 )) || echo "${C_YEL}(operation ended with code $rc)${C_RST}"; pause; return 0; }
 
 _pick_tunnel() {   # _pick_tunnel VAR
-    tunnels_load >/dev/null 2>&1
+    load_all >/dev/null 2>&1
     (( ${#T_NAME[@]} )) || { echo "No tunnels configured."; return 1; }
-    local i; for ((i=0;i<${#T_NAME[@]};i++)); do printf '  %2d) %s (%s:%s -> %s)\n' $((i+1)) "${T_NAME[i]}" "${T_LADDR[i]}" "${T_LPORT[i]}" "${T_TARGET[i]}"; done
+    local i host port
+    for ((i=0;i<${#T_NAME[@]};i++)); do
+        read -r host port < <(tunnel_dest "$i") || true
+        printf '  %2d) %-12s port %s -> %s:%s%s\n' $((i+1)) "${T_NAME[i]}" "${T_LPORT[i]}" "$host" "$port" "$( [[ "${T_EN[i]}" == yes ]] || echo '  (disabled)')"
+    done
     local n; read -r -p "Tunnel number: " n
     [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= ${#T_NAME[@]} )) || { echo "Invalid choice."; return 1; }
     printf -v "$1" '%s' "${T_NAME[n-1]}"
 }
 
 _pick_endpoint() {
-    endpoints_load >/dev/null 2>&1
+    load_all >/dev/null 2>&1
     (( ${#E_NAME[@]} )) || { echo "No foreign servers configured."; return 1; }
-    tunnels_load >/dev/null 2>&1
-    local i; for ((i=0;i<${#E_NAME[@]};i++)); do printf '  %2d) %s (%s, tunnel port(s) %s, admin %s)\n' $((i+1)) "${E_NAME[i]}" "${E_HOST[i]}" "$(ep_ports "$i" | tr ' ' ',')" "${E_APORT[i]}"; done
+    local i; for ((i=0;i<${#E_NAME[@]};i++)); do printf '  %2d) %s (%s, tunnel port(s) %s, admin %s port %s)\n' $((i+1)) "${E_NAME[i]}" "${E_HOST[i]}" "$(ep_ports "$i" | tr ' ' ',')" "${E_USER[i]}" "${E_APORT[i]}"; done
     local n; read -r -p "Foreign server number: " n
     [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= ${#E_NAME[@]} )) || { echo "Invalid choice."; return 1; }
     printf -v "$1" '%s' "${E_NAME[n-1]}"
@@ -56,147 +128,127 @@ _pick_endpoint() {
 v_host() { is_ipv4 "$1" || is_domain "$1"; }
 v_port_or_dash() { [[ "$1" == "-" ]] || is_port "$1"; }
 v_proto() { [[ "$1" =~ ^(tcp|udp|both)$ ]]; }
+v_int_or_dash() { [[ "$1" == "-" ]] || v_dns_interval "$1"; }
+v_12() { [[ "$1" == 1 || "$1" == 2 ]]; }
 v_any() { return 0; }
 
+# --- main menu --------------------------------------------------------------------------------
 menu_main() {
     local c
     while true; do
-        _choose c "Main menu" "System Dashboard" "Tunnel Management" "Foreign Server Management" "Service Management" \
-            "DNS Management" "Security Settings" "Network Diagnostics" "Resource Monitoring" "Automatic Recovery" \
-            "Backup and Restore" "Application Settings" "Update Manager" "Uninstall"
+        _choose c "Main menu" "Manage Tunnels" "Manage Foreign Servers" "Start / Stop / Restart" "Test & Diagnostics" \
+            "Update SSH Manager" "Advanced Settings" "Uninstall" "Exit"
         case "$c" in
-            0) return 0 ;;
-            1) _hdr "Dashboard"; ( dashboard ); pause ;;
-            2) menu_tunnels ;;
-            3) menu_endpoints ;;
-            4) menu_service ;;
-            5) menu_dns ;;
-            6) menu_security ;;
-            7) menu_diag ;;
-            8) _hdr "Resources"; ( resources --remote ); pause ;;
-            9) menu_recovery ;;
-            10) menu_backup ;;
-            11) menu_settings ;;
-            12) menu_update ;;
-            13) _hdr "Uninstall"; confirm "Uninstall SSH Manager from this server?" n && cmd_uninstall ;;
+            0|8) return 0 ;;
+            1) menu_tunnels ;;
+            2) menu_endpoints ;;
+            3) menu_service ;;
+            4) menu_diag ;;
+            5) menu_update ;;
+            6) menu_advanced ;;
+            7) _hdr "Uninstall"; confirm "Uninstall SSH Manager from this server?" n && ( cmd_uninstall ); pause ;;
         esac
     done
 }
 
+# --- 1. tunnels --------------------------------------------------------------------------------
 menu_tunnels() {
-    local c t v
+    local c t
     while true; do
-        _choose c "Tunnel Management" "List tunnels" "Add tunnel" "Edit tunnel" "Delete tunnel" "Change incoming port" \
-            "Change destination port" "Change destination domain or IP" "Enable / disable tunnel" "Test tunnel"
+        _choose c "Manage Tunnels" "List tunnels" "Add tunnel" "Edit tunnel" "Enable / disable tunnel" "Delete tunnel" "Test tunnel"
         case "$c" in
             0) return ;;
             1) _hdr "Tunnels"; ( load_all; tunnels_table ); pause ;;
             2) _hdr "Add tunnel"; _run menu_tunnel_add ;;
-            3) _hdr "Edit tunnel"; _pick_tunnel t || { pause; continue; }
-               local f; ask f "Field (port|listen|proto|dest|dest-port|endpoint|dns-interval)" "" v_any
-               ask v "New value" "" v_any; _run cmd_tunnel set "$t" "$f" "$v" ;;
-            4) _hdr "Delete tunnel"; _pick_tunnel t && _run cmd_tunnel delete "$t" ;;
-            5) _hdr "Change incoming port"; _pick_tunnel t || { pause; continue; }; ask v "New incoming port" "" is_port; _run cmd_tunnel set "$t" port "$v" ;;
-            6) _hdr "Change destination port"; _pick_tunnel t || { pause; continue; }
-               _show_dest_port "$t"; ask v "New destination port" "" is_port; _run cmd_tunnel set "$t" dest-port "$v" ;;
-            7) _hdr "Change destination"; _pick_tunnel t || { pause; continue; }; ask v "New destination domain or IPv4" "" v_host; _run cmd_tunnel set "$t" dest "$v" ;;
-            8) _hdr "Enable / disable"; _pick_tunnel t || { pause; continue; }
+            3) _hdr "Edit tunnel"; _pick_tunnel t || { pause; continue; }; _run menu_tunnel_edit "$t" ;;
+            4) _hdr "Enable / disable"; _pick_tunnel t || { pause; continue; }
                local i; i="$(tunnel_index "$t")"
                if [[ "${T_EN[i]}" == yes ]]; then _run cmd_tunnel disable "$t"; else _run cmd_tunnel enable "$t"; fi ;;
-            9) _hdr "Test tunnel"; _pick_tunnel t && _run cmd_tunnel test "$t" ;;
+            5) _hdr "Delete tunnel"; _pick_tunnel t && _run cmd_tunnel delete "$t" ;;
+            6) _hdr "Test tunnel"; _pick_tunnel t && _run cmd_tunnel test "$t" ;;
         esac
     done
 }
 
-# Explain what a destination port change will touch before asking for the port.
-_show_dest_port() {
-    ( load_all; local i e cur; i="$(tunnel_index "$1")" || exit 0
-      if [[ "${T_TARGET[i]}" == @* ]]; then
-          e="$(endpoint_index "${T_TARGET[i]#@}")" || exit 0
-          cur="${T_DPORT[i]}"; [[ "$cur" == "-" ]] && cur="${E_TPORT[e]}"
-          echo "  Managed tunnel: destination is foreign server '${E_NAME[e]}', dedicated port $cur."
-          echo "  Tunnels using that port: $(ep_port_users "$e" "$cur")"
-          echo "  The foreign server is reconfigured automatically (checked, backed up, verified,"
-          echo "  rolled back on both servers if anything fails). Admin SSH is never touched."
-      else
-          echo "  Unmanaged destination ${T_TARGET[i]}:${T_DPORT[i]}: only this server's NAT rule changes."
-      fi )
-}
-
 menu_tunnel_add() {
     load_all
-    local name port mode ep dest dport proto listen
+    local name port mode ep dest dport
     ask name "Tunnel name (a-z 0-9 _ -)" "" is_route_name
     ask port "Incoming port on this server" "" is_port
     if (( ${#E_NAME[@]} )); then
-        echo "Destination: 1) a managed foreign server   2) any host:port"
-        ask mode "Choice" 1 v_any
+        echo "Destination: 1) a managed foreign server (configured automatically)   2) any host:port (NAT only)"
+        ask mode "Choice" 1 v_12
     else mode=2; fi
-    proto=tcp; listen="*"
-    ask proto "Protocol (tcp|udp|both)" tcp v_proto
-    ask listen "Listen address (* = all)" "*" v_listen_addr
     if [[ "$mode" == 1 ]]; then
-        _pick_endpoint ep || return 1
+        if (( ${#E_NAME[@]} == 1 )); then ep="${E_NAME[0]}"; echo "  Foreign server: $ep"; else _pick_endpoint ep || return 1; fi
         local e; e="$(endpoint_index "$ep")"
-        echo "  Foreign destination port: the dedicated tunnel sshd on '$ep' is configured to listen on it"
-        echo "  automatically (coordinated change on both servers). Current port(s): $(ep_ports "$e" | tr ' ' ',')"
-        ask dport "Foreign destination port ('-' = the server's tunnel port ${E_TPORT[e]})" "-" v_port_or_dash
-        local -a extra=(); [[ "$dport" != "-" ]] && extra=(--dest-port "$dport")
-        cmd_tunnel add "$name" --port "$port" --endpoint "$ep" --proto "$proto" --listen "$listen" "${extra[@]}"
+        echo "  The foreign server's dedicated tunnel service is set to listen on the destination port"
+        echo "  automatically (checked, backed up, verified; rolled back on both servers on failure)."
+        ask dport "Destination port on $ep" "${E_TPORT[e]}" is_port
+        local -a extra=(); [[ "$dport" != "${E_TPORT[e]}" ]] && extra=(--dest-port "$dport")
+        cmd_tunnel add "$name" --port "$port" --endpoint "$ep" "${extra[@]}"
     else
         ask dest "Destination domain or IPv4" "" v_host
         ask dport "Destination port" "" is_port
-        cmd_tunnel add "$name" --port "$port" --dest "$dest" --dest-port "$dport" --proto "$proto" --listen "$listen"
+        cmd_tunnel add "$name" --port "$port" --dest "$dest" --dest-port "$dport"
     fi
 }
 
+# Every setting in one form; one coordinated change on both servers.
+menu_tunnel_edit() {
+    local t="$1"; load_all
+    local i; i="$(tunnel_index "$t")" || return 1
+    local host cport; read -r host cport < <(tunnel_dest "$i")
+    local cur_dest="$host"; [[ "${T_TARGET[i]}" == @* ]] && cur_dest="${T_TARGET[i]#@}"
+    echo "Press Enter to keep a value. Foreign servers: ${E_NAME[*]:-none}"
+    local port listen proto dest dport int new_ep=""
+    ask port "Incoming port" "${T_LPORT[i]}" is_port
+    ask dest "Destination (foreign server name, or domain/IPv4)" "$cur_dest" v_any
+    local -a args=()
+    if [[ "$dest" != "$cur_dest" ]]; then
+        if endpoint_index "$dest" >/dev/null 2>&1; then args+=(--endpoint "$dest"); new_ep="$dest"
+        elif v_host "$dest"; then args+=(--dest "$dest")
+        else echo "Not a foreign server name, domain or IPv4: $dest"; return "$E_VALIDATION"; fi
+    fi
+    local dp_def="$cport"
+    if [[ -n "$new_ep" ]]; then local e2; e2="$(endpoint_index "$new_ep")"; dp_def="${E_TPORT[e2]}"; fi
+    ask dport "Destination port" "$dp_def" is_port
+    # Leaving a managed server for a plain destination always needs the port.
+    if [[ "$dport" != "$dp_def" ]] || [[ "${args[0]:-}" == --dest && "${T_TARGET[i]}" == @* ]]; then args+=(--dest-port "$dport"); fi
+    ask proto  "Protocol (tcp|udp|both)" "${T_PROTO[i]}" v_proto
+    ask listen "Listen address (* = all)" "${T_LADDR[i]}" v_listen_addr
+    ask int    "DNS check interval in seconds ('-' = default $(cfg_get DNS_INTERVAL))" "${T_INT[i]}" v_int_or_dash
+    [[ "$port" != "${T_LPORT[i]}" ]] && args+=(--port "$port")
+    [[ "$proto" != "${T_PROTO[i]}" ]] && args+=(--proto "$proto")
+    [[ "$listen" != "${T_LADDR[i]}" ]] && args+=(--listen "$listen")
+    [[ "$int" != "${T_INT[i]}" ]] && args+=(--dns-interval "$int")
+    (( ${#args[@]} )) || { note "Nothing changed."; return 0; }
+    # Destination port of a foreign port shared with other tunnels: move all, or only this one?
+    if [[ " ${args[*]} " == *" --dest-port "* && "${T_TARGET[i]}" == @* && -z "$new_ep" && "${args[0]}" != --dest ]]; then
+        local e users; e="$(endpoint_index "${T_TARGET[i]#@}")"; users="$(ep_port_users "$e" "$cport")"
+        if [[ "$users" == *" "* ]]; then
+            echo "  Foreign port $cport is shared by: $users"
+            confirm "Move ALL of them to port $dport? (no = only '$t')" y || args+=(--only-this)
+        fi
+    fi
+    echo "Applying: ${args[*]}"
+    cmd_tunnel edit "$t" "${args[@]}"
+}
+
+# --- 2. foreign servers ------------------------------------------------------------------------
 menu_endpoints() {
-    local c ep v
+    local c ep
     while true; do
-        _choose c "Foreign Server Management" "List foreign servers" "Add foreign server" "Edit foreign server" "Remove foreign server" \
-            "Test management SSH connection" "Configure dedicated tunnel service" "Change remote tunnel port" \
-            "Start remote tunnel service" "Stop remote tunnel service" "Restart remote tunnel service" \
-            "View remote service status" "View remote logs" "Back up remote configuration" "Restore remote configuration" \
-            "Tunnel service settings" "Re-enrol (upgrade helper / re-authorise key)" "Re-pin host key" \
-            "Close all established tunnels (keep service running)"
+        _choose c "Manage Foreign Servers" "List foreign servers" "Add foreign server" "Edit foreign server" \
+            "Test connection" "Remove foreign server"
         case "$c" in
             0) return ;;
             1) _hdr "Foreign servers"; ( load_all; endpoints_table ); pause ;;
             2) _hdr "Add foreign server"; _run menu_endpoint_add ;;
-            3) _hdr "Edit foreign server"; _pick_endpoint ep || { pause; continue; }
-               local f; ask f "Field (host|admin-port|user)" "" v_any
-               ask v "New value" "" v_any; _run cmd_endpoint "set-$f" "$ep" "$v" ;;
-            4) _hdr "Remove"; _pick_endpoint ep || { pause; continue; }
-               if confirm "Also uninstall the remote tunnel service and helper?" n; then _run cmd_endpoint remove "$ep" --purge; else _run cmd_endpoint remove "$ep"; fi ;;
-            5) _hdr "Test"; _pick_endpoint ep && _run cmd_endpoint test "$ep" ;;
-            6) _hdr "Configure"; _pick_endpoint ep && _run cmd_endpoint configure "$ep" ;;
-            7) _hdr "Change remote tunnel port"; _pick_endpoint ep || { pause; continue; }; ask v "New tunnel port" "" is_port; _run cmd_endpoint set-port "$ep" "$v" ;;
-            8) _pick_endpoint ep && _run cmd_endpoint start "$ep" ;;
-            9) _hdr "Stop remote tunnel service"; _pick_endpoint ep || { pause; continue; }
-               echo "  1) drain     - stop accepting new tunnels; established tunnels continue (default)"
-               echo "  2) terminate - stop and close every established tunnel now"
-               echo "  The service stays stopped across reboots and automatic recovery until started again."
-               local sm; ask sm "Choice" 1 v_any
-               if [[ "$sm" == 2 ]]; then _run cmd_endpoint stop "$ep" --terminate; else _run cmd_endpoint stop "$ep" --drain; fi ;;
-            10) _pick_endpoint ep && _run cmd_endpoint restart "$ep" ;;
-            11) _hdr "Remote status"; _pick_endpoint ep && _run cmd_endpoint status "$ep" ;;
-            12) _hdr "Remote logs"; _pick_endpoint ep && _run cmd_endpoint logs "$ep" 80 ;;
-            13) _pick_endpoint ep && _run cmd_endpoint backup "$ep" ;;
-            14) _hdr "Restore remote"; _pick_endpoint ep || { pause; continue; }
-                ( load_all; e="$(endpoint_index "$ep")"; rssh "$e" list-backups )
-                ask v "Backup id" "" v_any; _run cmd_endpoint restore "$ep" "$v" ;;
-            15) _hdr "Tunnel service settings"; _pick_endpoint ep || { pause; continue; }
-                ( epc_load "$ep"; epc_render | sed 's/^/  /' )
-                echo "  Keys: LISTEN USE_PAM PASSWORD_AUTH SESSION_MODE PERMIT_OPEN"
-                echo "        ALLOWED_SOURCES BLOCK_PRIVATE_EGRESS MAX_STARTUPS CLIENT_ALIVE_INTERVAL ..."
-                local k; ask k "Setting (empty = cancel)" "-" v_any; [[ "$k" == "-" ]] && continue
-                ask v "Value" "" v_any
-                _run cmd_endpoint set "$ep" "$k" "$v" ;;
-            16) _pick_endpoint ep && _run cmd_endpoint enroll "$ep" ;;
-            17) _hdr "Re-pin host key"; _pick_endpoint ep || { pause; continue; }
-                ask v "Expected fingerprint (SHA256:..., empty = compare interactively)" "-" v_any
-                if [[ "$v" == "-" ]]; then _run cmd_endpoint repin "$ep"; else _run cmd_endpoint repin "$ep" "$v"; fi ;;
-            18) _pick_endpoint ep && _run cmd_endpoint drop-sessions "$ep" ;;
+            3) _hdr "Edit foreign server"; _pick_endpoint ep || { pause; continue; }; _run menu_endpoint_edit "$ep" ;;
+            4) _hdr "Test connection"; _pick_endpoint ep && _run cmd_endpoint test "$ep" ;;
+            5) _hdr "Remove foreign server"; _pick_endpoint ep || { pause; continue; }
+               if confirm "Also uninstall the dedicated tunnel service and helper from $ep?" n; then _run cmd_endpoint remove "$ep" --purge; else _run cmd_endpoint remove "$ep"; fi ;;
         esac
     done
 }
@@ -204,37 +256,113 @@ menu_endpoints() {
 menu_endpoint_add() {
     load_all
     local name host tp ap user
-    echo "The foreign server has TWO different SSH ports:"
-    echo "  * administrative SSH port - your existing sshd, used ONLY for management"
-    echo "  * dedicated tunnel port   - a separate sshd instance that carries client tunnels"
-    ask name "Foreign server name" "" is_route_name
+    echo "The foreign server uses TWO different SSH ports:"
+    echo "  * administrative SSH port - your existing sshd, used ONLY for management (never modified)"
+    echo "  * dedicated tunnel port   - a separate sshd instance, installed automatically, for client tunnels"
+    ask name "Foreign server name" "foreign$(( ${#E_NAME[@]} + 1 ))" is_route_name
     ask host "Domain or IPv4 address" "" v_host
-    ask ap "Administrative SSH port" 22 is_port
-    while true; do ask tp "Dedicated tunnel port" 8443 is_port; [[ "$tp" != "$ap" ]] && break; echo "Must differ from the administrative port."; done
-    ask user "Remote administrator username" root is_remote_user
+    while true; do ask tp "Dedicated tunnel port" 8443 is_port; ask ap "Administrative SSH port" 22 is_port; [[ "$tp" != "$ap" ]] && break; echo "The ports must differ."; done
+    ask user "Administrator username" root is_remote_user
     local auth bk=""
     echo "Authentication for the one-time enrolment: 1) password (typed at the SSH prompt, never stored)  2) existing private key"
-    ask auth "Choice" 1 v_any
+    ask auth "Choice" 1 v_12
     [[ "$auth" == 2 ]] && ask bk "Path to your private key" "$HOME/.ssh/id_ed25519" is_key_path
     local -a extra=(); [[ -n "$bk" ]] && extra=(--boot-key "$bk")
-    # Enrolment is followed by the coordinated deployment of the tunnel service.
     cmd_endpoint add "$name" --host "$host" --tunnel-port "$tp" --admin-port "$ap" --user "$user" "${extra[@]}"
 }
 
+menu_endpoint_edit() {
+    local ep="$1"; load_all
+    local e; e="$(endpoint_index "$ep")" || return 1
+    echo "Press Enter to keep a value. Every change is verified before it is saved."
+    local host ap user tp
+    ask host "Domain or IPv4 address" "${E_HOST[e]}" v_host
+    ask ap   "Administrative SSH port" "${E_APORT[e]}" is_port
+    ask user "Administrator username" "${E_USER[e]}" is_remote_user
+    ask tp   "Dedicated tunnel port" "${E_TPORT[e]}" is_port
+    local -a args=()
+    [[ "$host" != "${E_HOST[e]}" ]] && args+=(--host "$host")
+    [[ "$ap" != "${E_APORT[e]}" ]] && args+=(--admin-port "$ap")
+    [[ "$user" != "${E_USER[e]}" ]] && args+=(--user "$user")
+    [[ "$tp" != "${E_TPORT[e]}" ]] && args+=(--tunnel-port "$tp")
+    (( ${#args[@]} )) || { note "Nothing changed."; return 0; }
+    if [[ "$host" != "${E_HOST[e]}" || "$user" != "${E_USER[e]}" ]]; then
+        local bk; ask bk "Private key to re-authorise the management key if needed ('-' = password prompt)" "-" v_any
+        [[ "$bk" != "-" ]] && args+=(--boot-key "$bk")
+    fi
+    cmd_endpoint edit "$ep" "${args[@]}"
+}
+
+# --- 3. service ---------------------------------------------------------------------------------
 menu_service() {
     local c
     while true; do
-        _choose c "Service Management" "Status" "Start forwarding" "Stop forwarding" "Restart (re-apply) forwarding" \
-            "View logs (last 100)" "Follow logs (Ctrl-C to stop)" "Timer status"
+        _choose c "Start / Stop / Restart" "Status" "Start forwarding" "Stop forwarding" "Restart (re-apply) forwarding"
         case "$c" in
             0) return ;;
             1) _hdr "Status"; ( cmd_status ); pause ;;
             2) _run cmd_start ;;
-            3) confirm "Stop ALL forwarding?" n && _run cmd_stop ;;
+            3) confirm "Stop ALL forwarding on this server?" n && _run cmd_stop ;;
             4) _run cmd_restart ;;
-            5) ( cmd_logs -n 100 ) | less -R 2>/dev/null || true ;;
-            6) ( cmd_logs -f ) || true ;;
-            7) _hdr "Timer"; ( systemctl list-timers "$SSHM_TIMER_UNIT" --no-pager 2>/dev/null || echo "systemd not available" ); pause ;;
+        esac
+    done
+}
+
+# --- 4. diagnostics -----------------------------------------------------------------------------
+menu_diag() {
+    local c t ep
+    while true; do
+        _choose c "Test & Diagnostics" "Full check (this server + foreign servers)" "Quick check (no management connection)" \
+            "Test a tunnel" "Test a foreign server" "Live status dashboard" "Resource usage"
+        case "$c" in
+            0) return ;;
+            1) _hdr "Doctor"; ( doctor ); pause ;;
+            2) _hdr "Doctor"; ( doctor --local ); pause ;;
+            3) _pick_tunnel t && _run cmd_tunnel test "$t" ;;
+            4) _pick_endpoint ep && _run cmd_endpoint test "$ep" ;;
+            5) _hdr "Dashboard"; ( dashboard ); pause ;;
+            6) _hdr "Resources"; ( resources --remote ); pause ;;
+        esac
+    done
+}
+
+# --- 5. update ----------------------------------------------------------------------------------
+menu_update() {
+    local c v s
+    while true; do
+        _choose c "Update SSH Manager" "Check for updates and install (GitHub)" "Check only" "Foreign server helper versions" \
+            "Roll back to the previous version" "Offline update from a local copy" "Stored versions"
+        case "$c" in
+            0) return ;;
+            1) _hdr "Update"; _run cmd_update ;;
+            2) _hdr "Update check"; _run cmd_update check ;;
+            3) _hdr "Helpers"; _run cmd_update helpers ;;
+            4) _run cmd_update rollback ;;
+            5) ask v "Path to source directory or .tar.gz" "" v_any; ask s "SHA-256 of the tarball ('-' for a directory)" "-" v_any
+               if [[ "$s" == "-" ]]; then _run cmd_update from "$v"; else _run cmd_update from "$v" --sha256 "$s"; fi ;;
+            6) _hdr "Versions"; ( cmd_update list ); pause ;;
+        esac
+    done
+}
+
+# --- 6. advanced --------------------------------------------------------------------------------
+menu_advanced() {
+    local c
+    while true; do
+        _choose c "Advanced Settings" "DNS" "Firewall" "Security" "Authentication (tunnel service)" "Automatic recovery" \
+            "Resource monitoring" "Detailed logs" "Backup and restore" "Remote helper maintenance" "Application settings"
+        case "$c" in
+            0) return ;;
+            1) menu_dns ;;
+            2) menu_firewall ;;
+            3) menu_security ;;
+            4) menu_auth ;;
+            5) menu_recovery ;;
+            6) _hdr "Resources"; ( resources --remote ); pause ;;
+            7) menu_logs ;;
+            8) menu_backup ;;
+            9) menu_helpers ;;
+            10) menu_settings ;;
         esac
     done
 }
@@ -242,8 +370,8 @@ menu_service() {
 menu_dns() {
     local c v t
     while true; do
-        _choose c "DNS Management" "Show resolutions" "Force DNS refresh now" "Set default DNS interval" \
-            "Set per-tunnel DNS interval" "Set DNS timeout"
+        _choose c "DNS" "Show resolutions" "Force DNS refresh now" "Default DNS interval (now: $(cfg_get DNS_INTERVAL)s)" \
+            "Per-tunnel DNS interval" "DNS timeout (now: $(cfg_get DNS_TIMEOUT)s)"
         case "$c" in
             0) return ;;
             1) _hdr "DNS"; ( load_all; local i; for ((i=0;i<${#T_NAME[@]};i++)); do
@@ -251,41 +379,77 @@ menu_dns() {
                        "$(state_get "t_${T_NAME[i]}" ip)" "$(fmt_age "$(state_get "t_${T_NAME[i]}" ip_ts)")" "$(vstate_get "t_${T_NAME[i]}" dns_fail)"; done ); pause ;;
             2) _run cmd_reconcile --force-dns ;;
             3) ask v "Default DNS interval seconds (30-86400)" "$(cfg_get DNS_INTERVAL)" v_dns_interval; _run cmd_config set DNS_INTERVAL "$v" ;;
-            4) _pick_tunnel t || { pause; continue; }; ask v "Interval seconds or '-' for default" "-" v_any; _run cmd_tunnel set "$t" dns-interval "$v" ;;
+            4) _pick_tunnel t || { pause; continue; }; ask v "Interval seconds or '-' for default" "-" v_int_or_dash; _run cmd_tunnel edit "$t" --dns-interval "$v" ;;
             5) ask v "DNS timeout seconds (1-30)" "$(cfg_get DNS_TIMEOUT)" v_dns_timeout; _run cmd_config set DNS_TIMEOUT "$v" ;;
         esac
     done
 }
 
-menu_security() {
+menu_firewall() {
     local c v
     while true; do
-        _choose c "Security Settings" "Allow private destination addresses (now: $(cfg_get ALLOW_PRIVATE_DEST))" \
-            "FORWARD compatibility for UFW/Docker (now: $(cfg_get FORWARD_COMPAT))" "Firewall backend (now: $(cfg_get FW_BACKEND))" \
-            "Show pinned endpoint host keys" "Show management public key" "Management SSH timeout (now: $(cfg_get SSH_CONNECT_TIMEOUT)s)"
+        _choose c "Firewall" "Backend (now: $(cfg_get FW_BACKEND))" "FORWARD compatibility for UFW/Docker (now: $(cfg_get FORWARD_COMPAT))" \
+            "Allow private destination addresses (now: $(cfg_get ALLOW_PRIVATE_DEST))" "Manage IPv4 forwarding sysctl (now: $(cfg_get MANAGE_IP_FORWARD))"
         case "$c" in
             0) return ;;
-            1) ask v "yes/no" "$(cfg_get ALLOW_PRIVATE_DEST)" is_yesno; _run cmd_config set ALLOW_PRIVATE_DEST "$v" ;;
-            2) ask v "auto/always/never" "$(cfg_get FORWARD_COMPAT)" v_fwd_compat; _run cmd_config set FORWARD_COMPAT "$v" ;;
-            3) ask v "auto/nftables/iptables" "$(cfg_get FW_BACKEND)" v_backend
+            1) ask v "auto/nftables/iptables" "$(cfg_get FW_BACKEND)" v_backend
                _run bash -c '"$0" stop && "$0" config set FW_BACKEND "$1" && "$0" start' "$SSHM_BIN" "$v" ;;
-            4) _hdr "Pinned host keys"; ( ssh-keygen -lf "$SSHM_KNOWN_HOSTS" 2>/dev/null || echo "none" ); pause ;;
-            5) _hdr "Management key"; ( cat "$SSHM_MGMT_KEY_DEFAULT.pub" 2>/dev/null || echo "not generated yet" ); pause ;;
-            6) ask v "Seconds (3-60)" "$(cfg_get SSH_CONNECT_TIMEOUT)" v_ssh_timeout; _run cmd_config set SSH_CONNECT_TIMEOUT "$v" ;;
+            2) ask v "auto/always/never" "$(cfg_get FORWARD_COMPAT)" v_fwd_compat; _run cmd_config set FORWARD_COMPAT "$v" ;;
+            3) ask v "yes/no" "$(cfg_get ALLOW_PRIVATE_DEST)" is_yesno; _run cmd_config set ALLOW_PRIVATE_DEST "$v" ;;
+            4) ask v "yes/no" "$(cfg_get MANAGE_IP_FORWARD)" is_yesno; _run cmd_config set MANAGE_IP_FORWARD "$v" ;;
         esac
     done
 }
 
-menu_diag() {
-    local c t ep
+menu_security() {
+    local c v ep
     while true; do
-        _choose c "Network Diagnostics" "Full doctor (local + endpoints)" "Local checks only" "Test a tunnel" "Test a foreign server"
+        _choose c "Security" "Show pinned foreign server host keys" "Re-pin a foreign server host key" "Show management public key" \
+            "Management SSH timeout (now: $(cfg_get SSH_CONNECT_TIMEOUT)s)" "Update source (now: $(cfg_get UPDATE_REPO))" \
+            "Require signed updates (now: $(cfg_get UPDATE_SIGNED))"
         case "$c" in
             0) return ;;
-            1) _hdr "Doctor"; ( doctor ); pause ;;
-            2) _hdr "Doctor"; ( doctor --local ); pause ;;
-            3) _pick_tunnel t && _run cmd_tunnel test "$t" ;;
-            4) _pick_endpoint ep && _run cmd_endpoint test "$ep" ;;
+            1) _hdr "Pinned host keys"; ( ssh-keygen -lf "$SSHM_KNOWN_HOSTS" 2>/dev/null || echo "none" ); pause ;;
+            2) _hdr "Re-pin host key"; _pick_endpoint ep || { pause; continue; }
+               ask v "Expected fingerprint (SHA256:..., '-' = compare interactively)" "-" v_any
+               if [[ "$v" == "-" ]]; then _run cmd_endpoint repin "$ep"; else _run cmd_endpoint repin "$ep" "$v"; fi ;;
+            3) _hdr "Management key"; ( cat "$SSHM_MGMT_KEY_DEFAULT.pub" 2>/dev/null || echo "not generated yet" ); pause ;;
+            4) ask v "Seconds (3-60)" "$(cfg_get SSH_CONNECT_TIMEOUT)" v_ssh_timeout; _run cmd_config set SSH_CONNECT_TIMEOUT "$v" ;;
+            5) ask v "https://github.com/OWNER/REPO" "$(cfg_get UPDATE_REPO)" v_update_repo; _run cmd_config set UPDATE_REPO "$v" ;;
+            6) echo "  auto     = verify signatures when a trusted key is configured; otherwise ask"
+               echo "  required = refuse any update not signed by a trusted key ($SSHM_ETC/update-signers)"
+               ask v "auto/required" "$(cfg_get UPDATE_SIGNED)" v_update_signed; _run cmd_config set UPDATE_SIGNED "$v" ;;
+        esac
+    done
+}
+
+# Dedicated tunnel-service (sshd) authentication and access settings, per foreign server.
+menu_auth() {
+    local c ep v
+    _hdr "Authentication"; _pick_endpoint ep || { pause; return; }
+    while true; do
+        epc_load "$ep"
+        local src; src="$(epc_get ALLOWED_SOURCES)"
+        _choose c "Authentication: $ep" "Password authentication (now: $(epc_get PASSWORD_AUTH))" \
+            "PAM account checks (now: $(epc_get USE_PAM))" \
+            "Allowed client source networks (now: ${src:-any})" \
+            "Allowed forwarding targets (now: $(epc_get PERMIT_OPEN))" \
+            "Max authentication attempts (now: $(epc_get MAX_AUTH_TRIES))" \
+            "Block private-network egress (now: $(epc_get BLOCK_PRIVATE_EGRESS))" \
+            "Show all settings" "Change another setting"
+        case "$c" in
+            0) return ;;
+            1) ask v "yes/no" "$(epc_get PASSWORD_AUTH)" is_yesno; _run cmd_endpoint set "$ep" PASSWORD_AUTH "$v" ;;
+            2) ask v "yes/no" "$(epc_get USE_PAM)" is_yesno; _run cmd_endpoint set "$ep" USE_PAM "$v" ;;
+            3) ask v "Comma-separated IPv4/CIDR ('-' = any)" "${src:--}" v_any
+               [[ "$v" == "-" ]] && v=""; _run cmd_endpoint set "$ep" ALLOWED_SOURCES "$v" ;;
+            4) ask v "any, or host:port[,host:port...]" "$(epc_get PERMIT_OPEN)" v_permit_open; _run cmd_endpoint set "$ep" PERMIT_OPEN "$v" ;;
+            5) ask v "1-10" "$(epc_get MAX_AUTH_TRIES)" v_auth_tries; _run cmd_endpoint set "$ep" MAX_AUTH_TRIES "$v" ;;
+            6) ask v "yes/no" "$(epc_get BLOCK_PRIVATE_EGRESS)" is_yesno; _run cmd_endpoint set "$ep" BLOCK_PRIVATE_EGRESS "$v" ;;
+            7) _hdr "Settings of $ep"; epc_render | sed 's/^/  /'; pause ;;
+            8) echo "  Keys: ${EPC_KEYS[*]}"
+               local k; ask k "Setting ('-' = cancel)" "-" v_any; [[ "$k" == "-" ]] && continue
+               ask v "Value" "$(epc_get "$k")" v_any; _run cmd_endpoint set "$ep" "$k" "$v" ;;
         esac
     done
 }
@@ -293,8 +457,8 @@ menu_diag() {
 menu_recovery() {
     local c v
     while true; do
-        _choose c "Automatic Recovery" "Run reconcile / repair now" "Health check interval (now: $(cfg_get HEALTH_INTERVAL)s)" \
-            "Automatic recovery (now: $(cfg_get AUTO_RECOVERY))" "Remote auto-repair of tunnel services (now: $(cfg_get REMOTE_REPAIR))" \
+        _choose c "Automatic recovery" "Run check / repair now" "Health check interval (now: $(cfg_get HEALTH_INTERVAL)s)" \
+            "Automatic recovery (now: $(cfg_get AUTO_RECOVERY))" "Remote repair of tunnel services (now: $(cfg_get REMOTE_REPAIR))" \
             "Health probes (now: $(cfg_get HEALTH_PROBE))" "Last recovery events"
         case "$c" in
             0) return ;;
@@ -309,16 +473,63 @@ menu_recovery() {
     done
 }
 
-menu_backup() {
-    local c v
+menu_logs() {
+    local c ep v
     while true; do
-        _choose c "Backup and Restore" "Create backup" "List backups" "Restore a backup" "Roll back to last backup"
+        _choose c "Detailed logs" "This server: last 100 lines" "This server: follow (Ctrl-C to stop)" "Foreign server logs" \
+            "Last update log" "Log level (now: $(cfg_get LOG_LEVEL))" "Timer status"
+        case "$c" in
+            0) return ;;
+            1) ( cmd_logs -n 100 ) | less -R 2>/dev/null || true ;;
+            2) ( cmd_logs -f ) || true ;;
+            3) _hdr "Remote logs"; _pick_endpoint ep && _run cmd_endpoint logs "$ep" 80 ;;
+            4) _hdr "Update log"; ( cat "$SSHM_RUN/update.log" 2>/dev/null || echo "No update has run since the last boot." ); pause ;;
+            5) ask v "debug/info/warning/error" "$(cfg_get LOG_LEVEL)" v_loglevel; _run cmd_config set LOG_LEVEL "$v" ;;
+            6) _hdr "Timer"; ( systemctl list-timers "$SSHM_TIMER_UNIT" --no-pager 2>/dev/null || echo "systemd not available" ); pause ;;
+        esac
+    done
+}
+
+menu_backup() {
+    local c v ep
+    while true; do
+        _choose c "Backup and restore" "Create backup (this server + foreign servers)" "List backups" "Restore a backup" \
+            "Roll back to the last backup" "Backups kept (now: $(cfg_get BACKUP_KEEP))" "Foreign server: list backups" "Foreign server: restore a backup"
         case "$c" in
             0) return ;;
             1) _run cmd_backup create ;;
             2) _hdr "Backups"; ( backup_list ); pause ;;
             3) ( backup_list ); ask v "Backup id" "" v_any; _run cmd_backup restore "$v" ;;
             4) _run cmd_backup rollback ;;
+            5) ask v "1-100" "$(cfg_get BACKUP_KEEP)" v_backup_keep; _run cmd_config set BACKUP_KEEP "$v" ;;
+            6) _pick_endpoint ep && _run cmd_endpoint backups "$ep" ;;
+            7) _pick_endpoint ep || { pause; continue; }; ( cmd_endpoint backups "$ep" )
+               ask v "Backup id" "" v_any; _run cmd_endpoint restore "$ep" "$v" ;;
+        esac
+    done
+}
+
+menu_helpers() {
+    local c ep
+    while true; do
+        _choose c "Remote helper maintenance" "Helper versions / upgrade" "Re-enrol (upgrade helper, re-authorise key)" \
+            "Re-apply tunnel service configuration" "Tunnel service status" "Start tunnel service" "Stop tunnel service" \
+            "Restart tunnel service (keeps established tunnels)" "Close all established tunnels"
+        case "$c" in
+            0) return ;;
+            1) _hdr "Helpers"; _run cmd_update helpers ;;
+            2) _pick_endpoint ep && _run cmd_endpoint enroll "$ep" ;;
+            3) _pick_endpoint ep && _run cmd_endpoint configure "$ep" ;;
+            4) _pick_endpoint ep && _run cmd_endpoint status "$ep" ;;
+            5) _pick_endpoint ep && _run cmd_endpoint start "$ep" ;;
+            6) _hdr "Stop tunnel service"; _pick_endpoint ep || { pause; continue; }
+               echo "  1) drain     - refuse new tunnels; established tunnels continue (default)"
+               echo "  2) terminate - stop and close every established tunnel now"
+               echo "  It stays stopped across reboots and automatic recovery until started again."
+               local sm; ask sm "Choice" 1 v_12
+               if [[ "$sm" == 2 ]]; then _run cmd_endpoint stop "$ep" --terminate; else _run cmd_endpoint stop "$ep" --drain; fi ;;
+            7) _pick_endpoint ep && _run cmd_endpoint restart "$ep" ;;
+            8) _pick_endpoint ep && confirm "Close every established tunnel on $ep?" n && _run cmd_endpoint drop-sessions "$ep" ;;
         esac
     done
 }
@@ -326,32 +537,13 @@ menu_backup() {
 menu_settings() {
     local c v
     while true; do
-        _choose c "Application Settings" "Show configuration" "Log level (now: $(cfg_get LOG_LEVEL))" \
-            "Backups to keep (now: $(cfg_get BACKUP_KEEP))" "Remote status cache TTL (now: $(cfg_get STATUS_CACHE_TTL)s)" \
-            "Manage IPv4 forwarding sysctl (now: $(cfg_get MANAGE_IP_FORWARD))" "Validate configuration"
+        _choose c "Application settings" "Show configuration" "Remote status cache TTL (now: $(cfg_get STATUS_CACHE_TTL)s)" \
+            "Validate configuration"
         case "$c" in
             0) return ;;
             1) _hdr "Configuration"; ( cmd_config show ); pause ;;
-            2) ask v "debug/info/warning/error" "$(cfg_get LOG_LEVEL)" v_loglevel; _run cmd_config set LOG_LEVEL "$v" ;;
-            3) ask v "1-100" "$(cfg_get BACKUP_KEEP)" v_backup_keep; _run cmd_config set BACKUP_KEEP "$v" ;;
-            4) ask v "0-3600" "$(cfg_get STATUS_CACHE_TTL)" v_cache_ttl; _run cmd_config set STATUS_CACHE_TTL "$v" ;;
-            5) ask v "yes/no" "$(cfg_get MANAGE_IP_FORWARD)" is_yesno; _run cmd_config set MANAGE_IP_FORWARD "$v" ;;
-            6) _run cmd_config validate ;;
-        esac
-    done
-}
-
-menu_update() {
-    local c v s
-    while true; do
-        _choose c "Update Manager" "Show version" "Update from local source directory or tarball" "Roll back to previous version" "List stored versions"
-        case "$c" in
-            0) return ;;
-            1) echo "ssh-manager $SSHM_VERSION"; pause ;;
-            2) ask v "Path to source directory or .tar.gz" "" v_any; ask s "SHA-256 of tarball (empty for directory)" "-" v_any
-               if [[ "$s" == "-" ]]; then _run cmd_update "$v"; else _run cmd_update "$v" --sha256 "$s"; fi ;;
-            3) _run cmd_update rollback ;;
-            4) _hdr "Versions"; ( cmd_update list ); pause ;;
+            2) ask v "0-3600" "$(cfg_get STATUS_CACHE_TTL)" v_cache_ttl; _run cmd_config set STATUS_CACHE_TTL "$v" ;;
+            3) _run cmd_config validate ;;
         esac
     done
 }

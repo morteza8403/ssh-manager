@@ -1,4 +1,4 @@
-# SSH Manager v2.0.1
+# SSH Manager v2.1.0
 
 Centralized, ultra-lightweight SSH tunnel and kernel port-forwarding manager for
 Ubuntu / Debian.
@@ -43,24 +43,39 @@ The installer only installs packages that are missing, and asks before it does.
 ## Installation (Iran server only)
 
 ```bash
-git clone -b ssh-manager-v2 https://github.com/morteza8403/ssh-manager.git
+git clone https://github.com/morteza8403/ssh-manager.git
 ```
 
 ```bash
 cd ssh-manager && sudo bash install.sh
 ```
 
-The installer asks for:
+The clone always gets the latest release (the repository's default branch). The
+installer asks only for:
 
 1. **Iran incoming tunnel port**: where SSH clients connect, for example `5566`.
 2. **Foreign server domain or IPv4.**
 3. **Foreign dedicated tunnel port**: a *new* sshd instance, for example `8443`.
-4. **Foreign administrative SSH port**: your *existing* sshd, for example `22`. It is
-   used only for management.
-5. **Remote administrator username**: `root`, or a sudo-capable user.
+4. **Foreign administrative SSH port**: your *existing* sshd (default `22`). It is
+   used only for management and is never modified.
+5. **Remote administrator username** (default `root`, or a sudo-capable user).
 6. **Authentication for the one-time enrolment**: a password typed at the normal
    OpenSSH prompt (never stored), or an existing private key.
-7. **DNS monitoring interval** (default 300 s).
+
+Everything else uses safe defaults, which you can change later under
+**Advanced Settings**:
+
+| Setting | Default |
+|---|---|
+| Protocol | TCP |
+| Firewall backend | automatic (nftables, else iptables) |
+| DNS check / health check | every 300 s / every 60 s |
+| Automatic recovery, remote repair, rollback, start at boot, configuration backups | enabled |
+| Tunnel logins | password **and** public key, PAM account checks; no user/group restriction |
+| Password protections | `MaxAuthTries 3`, `MaxStartups 10:30:60`, `LoginGraceTime 30`, no empty passwords, root refused |
+| Shells, remote commands, PTY, SFTP/SCP, root on the endpoint | refused (always) |
+| Remote destination ports | configured on the foreign server automatically |
+| Foreign admin SSH | independent, never changed or restarted |
 
 Then it:
 
@@ -95,8 +110,10 @@ membership and no change in SSH Manager. Clients connect to the **Iran** server,
 example `ssh -N -D 1080 -p 5566 alice@IRAN_IP`, with their own credentials on the
 foreign server.
 
-* **Authentication:** public keys always; passwords only after
-  `ssh-manager endpoint set NAME PASSWORD_AUTH yes` (off by default).
+* **Authentication:** public keys and passwords (2.1.0 default for new foreign servers;
+  turn passwords off with `ssh-manager endpoint set NAME PASSWORD_AUTH no` or
+  Advanced Settings → Authentication). Foreign servers set up with an older release keep
+  the setting they had (passwords off) until you change it.
 * **Account policy:** `USE_PAM=yes` (default) applies the system's own PAM account
   rules, exactly as for the system sshd: expiry dates, `pam_nologin`, `pam_access`,
   LDAP/SSSD accounts. With `USE_PAM=no` sshd reads `/etc/shadow` itself and refuses
@@ -118,18 +135,39 @@ foreign server.
 Run `sudo ssh-manager` for the interactive menu:
 
 ```
- 1) System Dashboard        6) Security Settings      11) Application Settings
- 2) Tunnel Management       7) Network Diagnostics    12) Update Manager
- 3) Foreign Server Mgmt     8) Resource Monitoring    13) Uninstall
- 4) Service Management      9) Automatic Recovery      0) Exit
- 5) DNS Management         10) Backup and Restore
+================================================================
+  SSH MANAGER v2.1.0   Main menu
+  Service       : running   (start at boot: yes)
+  Tunnels       : 2 active of 2   Foreign servers: 1
+    main         0.0.0.0:5566/tcp -> f1.example.com:8443
+    web          0.0.0.0:6080/tcp -> example.org:443
+  Connectivity  : OK: all 2 reachable (checked 40s ago)
+  Auto-recovery : enabled (local + remote, every 60s)
+================================================================
+   1) Manage Tunnels            5) Update SSH Manager
+   2) Manage Foreign Servers    6) Advanced Settings
+   3) Start / Stop / Restart    7) Uninstall
+   4) Test & Diagnostics        8) Exit
 ```
 
-Each item has a submenu for the full set of operations. For example, Tunnel Management
-has add, edit, delete, change incoming port, destination port and destination host,
-enable/disable, test and list. Foreign Server Management has add, edit, remove, test
-connection, configure service, change tunnel port, start/stop/restart, status, logs,
-backup and restore. Every remote action runs over SSH from the Iran server.
+The header comes from local state and from what the 60-second health check last
+recorded: opening the menu never connects to a foreign server.
+
+* **Manage Tunnels:** list, add, edit, enable/disable, delete, test. *Edit* shows every
+  setting of the tunnel in one form (incoming port, destination server or host,
+  destination port, protocol, listen address, DNS interval) and applies all changes in
+  one operation, on both servers when a foreign server is involved.
+* **Manage Foreign Servers:** list, add, edit, test connection, remove. Adding enrols the
+  server (host key confirmation, dedicated management key, helper) and deploys the
+  dedicated tunnel sshd automatically. *Edit* changes the address, admin port, admin user
+  and tunnel port in one form; each change is verified before it is saved.
+* **Start / Stop / Restart**, **Test & Diagnostics** (full check, quick local check, tunnel
+  and server tests, dashboard, resources), **Update SSH Manager** (see below).
+* **Advanced Settings:** DNS, firewall backend, security (host-key pins, update source and
+  signature policy), tunnel-service authentication (passwords, PAM, allowed sources and
+  targets, MaxAuthTries, egress), automatic recovery, resource monitoring, detailed logs,
+  backup and restore, remote helper maintenance (helper upgrade, re-enrolment, service
+  start/stop/drain/restart, closing sessions) and application settings.
 
 ### Non-interactive commands (automation)
 
@@ -137,22 +175,22 @@ backup and restore. Every remote action runs over SSH from the Iran server.
 ssh-manager status | start | stop | restart | logs [-f] | doctor | config | version
 ssh-manager tunnel add web --port 6080 --dest example.org --dest-port 443
 ssh-manager tunnel add t2  --port 5567 --endpoint foreign2
-ssh-manager tunnel set web port 6081            # also: dest, dest-port, listen, proto, dns-interval
 ssh-manager tunnel add t3  --port 5568 --endpoint foreign1 --dest-port 9600   # foreign sshd is configured too
-ssh-manager tunnel set t3 dest-port 9601        # managed tunnel: coordinated change on BOTH servers
-ssh-manager tunnel set t3 dest-port 9602 --only-this   # leave a shared port, move only this tunnel
+ssh-manager tunnel edit t3 --port 5569 --dest-port 9601 --dns-interval 120     # several settings, one operation
+ssh-manager tunnel edit t3 --dest-port 9602 --only-this   # leave a shared port, move only this tunnel
+ssh-manager tunnel set web port 6081            # one field: port, dest, dest-port, listen, proto, dns-interval
 ssh-manager tunnel enable|disable|delete|test web
 ssh-manager endpoint add foreign2 --host f2.example.com --tunnel-port 9022 --admin-port 22 --user admin   # enrol + deploy
+ssh-manager endpoint edit foreign1 --host f1.example.com --admin-port 2222 --tunnel-port 9443   # verified step by step
 ssh-manager endpoint configure foreign2         # re-deploy / re-sync the dedicated tunnel sshd (coordinated)
-ssh-manager endpoint set-port foreign1 9443     # coordinated change on BOTH servers
 ssh-manager endpoint set foreign1 PERMIT_OPEN "*:443,*:80"   # applied to the foreign server at once
 ssh-manager endpoint stop foreign1 [--drain|--terminate]     # intentional stop (see below)
 ssh-manager endpoint start|restart|reload|drop-sessions foreign1
-ssh-manager endpoint set-host foreign1 f1.example.com --fingerprint SHA256:...   # verified before saving
 ssh-manager endpoint status|logs|backup|backups foreign1
 ssh-manager endpoint restore foreign1 ID         # remote restore, controller and NAT follow
 ssh-manager backup create|list|restore ID|rollback   # controller + every endpoint
-ssh-manager update /path/to/release-dir | ssh-manager update release.tgz --sha256 HEX | ssh-manager update rollback
+ssh-manager update check | update | update rollback | update helpers [--enroll]
+ssh-manager update from /path/to/release-dir | update from release.tgz --sha256 HEX   # offline
 ```
 
 Exit codes: `0` ok, `2` usage, `3` permission, `4` config, `5` firewall, `7` service,
@@ -209,8 +247,8 @@ operation. The dedicated sshd listens on the server's tunnel port plus every exp
 destination port of its tunnels (up to 15).
 
 Every command and menu entry that changes this port set uses the same transaction:
-`tunnel add`, `tunnel set … dest-port|endpoint|dest`, `tunnel delete`,
-`endpoint set-port`, `endpoint add` (deploys after enrolment), `endpoint configure`,
+`tunnel add`, `tunnel edit`, `tunnel set … dest-port|endpoint|dest`, `tunnel delete`,
+`endpoint set-port`, `endpoint edit --tunnel-port`, `endpoint add` (deploys after enrolment), `endpoint configure`,
 `backup restore`, and the installer's first tunnel. The steps are:
 
 1. Connect over the management channel: the existing admin SSH port and the dedicated key.
@@ -246,6 +284,53 @@ confirms the shared change.
   Set `endpoint set NAME FIREWALL no` to disable this.
 * The foreign server's administrative sshd is never changed or restarted, and no
   persistent connection or agent is used.
+
+## Updating
+
+```bash
+sudo ssh-manager update check     # what is new (contacts GitHub now, nothing is installed)
+```
+
+```bash
+sudo ssh-manager update           # check, show the changes, ask, install
+```
+
+The update manager runs only when you start it; nothing checks in the background.
+
+1. **Source.** Only `https://github.com/OWNER/REPO` URLs are accepted (default: this
+   repository, setting `UPDATE_REPO`). The repository's default branch is read from the
+   repository itself, never assumed. git runs with TLS verification and without any
+   user or system git configuration.
+2. **Integrity.** git downloads exactly the commit the branch points to and verifies every
+   object against its hash; the branch is read again and must still point to that commit.
+3. **Authenticity.** If a trusted signing key is configured (`trust/allowed_signers` in the
+   installed copy, or `/etc/ssh-manager/update-signers`, OpenSSH format), the commit must
+   carry a valid signature by one of those keys, otherwise the update is refused. Without a
+   key the update is shown as *not independently signed* (authenticated by TLS to
+   github.com only) and needs your confirmation; `UPDATE_SIGNED=required` refuses it.
+4. **Content.** Only regular tracked files are accepted (no symlinks or submodules),
+   `SHA256SUMS` must match if present, every script must pass `bash -n`, and an older
+   version is never installed.
+5. **Install.** Configuration backup and code snapshot, atomic directory swap, then
+   checks with the new code (version, configuration, forwarding rules). If any check fails
+   the previous version and configuration are restored automatically (exit code `10`).
+   Tunnels, foreign servers, settings, keys and host-key pins are kept.
+6. **Foreign helpers.** After an update the helper version of every foreign server is
+   checked. An upgrade is done by an authorized re-enrolment (`update helpers --enroll`,
+   or the menu): the administrator's password or key is used once, never stored. The
+   helper's own key cannot replace the helper.
+
+`ssh-manager update rollback` steps back to the previous stored version (three are kept).
+If GitHub is not reachable from the server, copy a release directory or tarball to it and
+use `ssh-manager update from …` (a directory needs a valid `SHA256SUMS`, a tarball its
+published SHA-256).
+
+**From 2.0.x:** 2.0.x has no GitHub updater. Upgrade once with `git pull` (or a fresh
+clone) and `sudo bash install.sh --upgrade` in the new copy, or run 2.0.x's
+`sudo ssh-manager update /path/to/clone` (it asks for confirmation when the copy has no
+`SHA256SUMS`). The
+migration is automatic: settings you chose are kept, new settings get their defaults,
+established tunnels keep running.
 
 ## Files
 
@@ -300,11 +385,15 @@ password enrolment and UFW/firewalld on two disposable VMs. See [docs/TESTING.md
 
 * همه‌چیز **فقط روی سرور ایران** نصب می‌شود: `sudo bash install.sh`. سپس با دستور `ssh-manager` مدیریت کنید.
 * سرور خارج فقط یک sshd اختصاصی تونل (پورت جدا، مثلاً 8443) و یک اسکریپت کمکی دارد که فقط هنگام فراخوانی از سرور ایران اجرا می‌شود. ورود دستی به سرور خارج لازم نیست.
+* نصب: `git clone https://github.com/morteza8403/ssh-manager.git` و سپس `cd ssh-manager && sudo bash install.sh`. نصب‌کننده فقط پورت ورودی ایران، دامنه/IP سرور خارج، پورت تونل خارج، پورت SSH مدیریتی (پیش‌فرض 22)، نام کاربری مدیر (پیش‌فرض root) و روش احراز هویت اولیه را می‌پرسد. بقیه با پیش‌فرض‌های امن تنظیم می‌شوند.
+* منوی اصلی: ۱) مدیریت تونل‌ها ۲) مدیریت سرورهای خارج ۳) شروع/توقف/راه‌اندازی مجدد ۴) تست و عیب‌یابی ۵) به‌روزرسانی ۶) تنظیمات پیشرفته ۷) حذف ۸) خروج. باز کردن منو هیچ اتصالی به سرور خارج برقرار نمی‌کند.
+* به‌روزرسانی: `sudo ssh-manager update check` و `sudo ssh-manager update`. نسخهٔ جدید از مخزن رسمی GitHub دریافت، بررسی (یکپارچگی، امضا در صورت تنظیم کلید، نحو اسکریپت‌ها) و پس از تأیید شما نصب می‌شود؛ در صورت خطا خودکار به نسخهٔ قبلی برمی‌گردد. اگر GitHub در دسترس نیست: `ssh-manager update from مسیر`.
+* ورود با رمز عبور و کلید عمومی برای سرورهای جدید فعال است (با محدودیت تعداد تلاش). سرورهای قدیمی تنظیم قبلی خود را نگه می‌دارند.
 * **پورت مدیریتی SSH خارج** (مثلاً 22) فقط برای مدیریت است. **پورت تونل** (مثلاً 8443) ترافیک کاربران را حمل می‌کند. این دو هرگز یکی نیستند.
 * رمز عبور مدیر فقط یک بار در اعلان خود OpenSSH وارد می‌شود و هرگز ذخیره نمی‌شود. پس از آن یک کلید مدیریتی محدود (فقط اجرای اسکریپت کمکی) استفاده می‌شود.
 * حساب‌های کاربری سرور خارج توسط سیستم دیگری مدیریت می‌شوند. SSH Manager هیچ گروه یا محدودیت کاربری اضافه نمی‌کند: هر حساب معتبر لینوکسی (موجود یا جدید) با رمز یا کلید خودش فقط برای تونل وارد می‌شود. ورود root، شِل، اجرای دستور، PTY، SFTP و SCP همیشه مسدود است.
 * ارتقا از 2.0.0: برای حذف محدودیت قدیمی گروه `sshtunnel`، یک بار از سرور ایران `ssh-manager endpoint enroll NAME` را اجرا کنید.
 * تغییر پورت تونل خارج: `ssh-manager endpoint set-port foreign1 9443`. این تغییر روی هر دو سرور هماهنگ انجام می‌شود و در صورت خطا به‌طور خودکار برمی‌گردد.
-* تغییر پورت مقصد یک تونل مدیریت‌شده (`ssh-manager tunnel set NAME dest-port PORT` یا منوی Tunnel Management) فقط قانون NAT را عوض نمی‌کند: sshd اختصاصی و فایروال سرور خارج هم به‌طور خودکار تنظیم، بررسی و در صورت خطا روی هر دو سرور برگردانده می‌شوند. اگر چند تونل از یک پورت استفاده کنند، فهرست آن‌ها نمایش داده می‌شود و تأیید گرفته می‌شود.
+* تغییر پورت مقصد یک تونل مدیریت‌شده (`ssh-manager tunnel edit NAME --dest-port PORT` یا منوی Manage Tunnels) فقط قانون NAT را عوض نمی‌کند: sshd اختصاصی و فایروال سرور خارج هم به‌طور خودکار تنظیم، بررسی و در صورت خطا روی هر دو سرور برگردانده می‌شوند. اگر چند تونل از یک پورت استفاده کنند، فهرست آن‌ها نمایش داده می‌شود و تأیید گرفته می‌شود.
 * توقف عمدی سرویس تونل خارج (`ssh-manager endpoint stop NAME`) پس از ریبوت و توسط بازیابی خودکار لغو نمی‌شود. با `--terminate` اتصال‌های فعلی هم قطع می‌شوند.
 * عیب‌یابی: `sudo ssh-manager doctor` · لاگ‌ها: `sudo ssh-manager logs -f`

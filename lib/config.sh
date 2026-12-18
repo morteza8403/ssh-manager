@@ -54,6 +54,7 @@ declare -gA CFG_VALIDATOR=(
     [STATUS_CACHE_TTL]=v_cache_ttl
     [PROBE_USER]=v_probe_user       [PROBE_KEY]=v_probe_key
     [PROBE_TARGET]=v_probe_target
+    [UPDATE_REPO]=v_update_repo     [UPDATE_SIGNED]=v_update_signed
 )
 declare -gA CFG_DEFAULT=(
     [FW_BACKEND]=auto [LOG_LEVEL]=info [DNS_INTERVAL]=300 [DNS_TIMEOUT]=5
@@ -62,12 +63,19 @@ declare -gA CFG_DEFAULT=(
     [AUTO_RECOVERY]=yes [REMOTE_REPAIR]=yes [REMOTE_REPAIR_AFTER]=3
     [BACKUP_KEEP]=10 [SSH_CONNECT_TIMEOUT]=10 [STATUS_CACHE_TTL]=60
     [PROBE_USER]="" [PROBE_KEY]="" [PROBE_TARGET]=""
+    [UPDATE_REPO]="https://github.com/morteza8403/ssh-manager" [UPDATE_SIGNED]=auto
 )
 CFG_KEYS=(FW_BACKEND LOG_LEVEL DNS_INTERVAL DNS_TIMEOUT DNS_BACKOFF_MAX HEALTH_INTERVAL HEALTH_PROBE
           ALLOW_PRIVATE_DEST FORWARD_COMPAT MANAGE_IP_FORWARD AUTO_RECOVERY REMOTE_REPAIR
           REMOTE_REPAIR_AFTER BACKUP_KEEP SSH_CONNECT_TIMEOUT STATUS_CACHE_TTL
-          PROBE_USER PROBE_KEY PROBE_TARGET)
+          PROBE_USER PROBE_KEY PROBE_TARGET UPDATE_REPO UPDATE_SIGNED)
 
+v_update_repo() {
+    [[ "$1" =~ ^https://github\.com/[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$ && "$1" != *..* ]] && return 0
+    # Local repositories are accepted only by the test suite.
+    [[ "${SSHM_TEST:-0}" == 1 && "$1" =~ ^file:///[A-Za-z0-9_./-]+$ && "$1" != *..* ]]
+}
+v_update_signed()   { [[ "$1" == auto || "$1" == required ]]; }
 v_backend()         { [[ "$1" == auto || "$1" == nftables || "$1" == iptables ]]; }
 v_loglevel()        { [[ "$1" =~ ^(debug|info|warning|error)$ ]]; }
 v_dns_interval()    { is_int_range "$1" 30 86400; }
@@ -182,7 +190,7 @@ declare -gA EPC_VALIDATOR=(
     [FIREWALL]=v_fw_mode
 )
 declare -gA EPC_DEFAULT=(
-    [LISTEN]="*" [USE_PAM]=yes [PASSWORD_AUTH]=no
+    [LISTEN]="*" [USE_PAM]=yes [PASSWORD_AUTH]=yes
     [SESSION_MODE]=deny [PERMIT_OPEN]=any [ALLOWED_SOURCES]="" [BLOCK_PRIVATE_EGRESS]=yes
     [MAX_STARTUPS]=10:30:60 [CLIENT_ALIVE_INTERVAL]=30 [LOGIN_GRACE]=30 [MAX_AUTH_TRIES]=3
     [SSH_LOG_LEVEL]=INFO [FIREWALL]=auto

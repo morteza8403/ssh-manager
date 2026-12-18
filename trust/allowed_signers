@@ -1,0 +1,13 @@
+# Trusted signing keys for `ssh-manager update` (OpenSSH allowed_signers format).
+#
+# When this file (or /etc/ssh-manager/update-signers) holds at least one key,
+# every update downloaded from GitHub MUST be a commit signed by one of these
+# keys (git commit -S with gpg.format=ssh); unsigned or wrongly signed commits
+# are refused. With no key, updates are authenticated by TLS to github.com
+# only and need an explicit confirmation (UPDATE_SIGNED=required refuses them).
+#
+# Format, one per line:
+#   maintainer@example.org namespaces="git" ssh-ed25519 AAAA...
+#
+# A key added here only takes effect for the NEXT update (this file is read
+# from the installed copy), so a compromised download cannot add its own key.

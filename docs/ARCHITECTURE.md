@@ -42,7 +42,8 @@
 | `lib/remote.sh` | OpenSSH control plane: pinning, enrolment, `rssh`, status cache |
 | `lib/ops.sh` | backups, transactional commit with rollback, coordinated two-server changes, path tests |
 | `lib/diag.sh` | doctor, dashboard, on-demand resource monitoring |
-| `lib/menu.sh` | hierarchical interactive menu (plain bash) |
+| `lib/update.sh` | on-demand GitHub update manager: source pinning, default-branch detection, integrity/signature/content checks, atomic install, post-checks, automatic rollback, helper compatibility |
+| `lib/menu.sh` | interactive menu (plain bash, 8 main items); the header uses only local and cached state, never a remote connection |
 | `remote/sshm-remote` | endpoint helper (copied to the foreign server at enrolment) |
 | `remote/bootstrap.sh` | one-time enrolment script (runs on the foreign server via the admin's own SSH) |
 

@@ -69,7 +69,7 @@ Restrictions are enforced by native OpenSSH directives, not by a restricted shel
 | Agent / X11 / tun / unix sockets | `AllowAgentForwarding no`, `X11Forwarding no`, `PermitTunnel no`, `AllowStreamLocalForwarding no` |
 | Root login | `PermitRootLogin no`, `DenyUsers root` |
 | Which accounts may log in | Decided by the operating system and the external account system, not by SSH Manager (no `AllowGroups`/`AllowUsers`). With `UsePAM yes` (default) the system PAM account stack applies (expiry, `pam_nologin`, `pam_access`, LDAP/SSSD); with `USE_PAM=no` sshd applies its own shadow checks (locked `!`, expiry). |
-| Password guessing | public key only by default (`PASSWORD_AUTH=yes` to allow passwords), `MaxAuthTries 3`, `MaxStartups 10:30:60`, `LoginGraceTime 30` |
+| Password guessing | passwords allowed by default for new foreign servers since 2.1.0 (`PASSWORD_AUTH=no` for keys only), with `MaxAuthTries 3`, `MaxStartups 10:30:60` (random early drop of unauthenticated connections), `LoginGraceTime 30`, `PermitEmptyPasswords no` and root refused. Servers set up with an older release keep their previous setting (keys only). Use `ALLOWED_SOURCES` to accept logins only from the Iran server's address. |
 | Access to local or private services | `IPAddressDeny=` on the unit (cgroup BPF, enforced by the kernel): loopback, link-local, multicast, RFC 1918, CGNAT, `fc00::/7` and the host's own public addresses. Local DNS stubs (`127.0.0.53`) stay allowed so `-D` can resolve names. Optionally `PERMIT_OPEN` (destination allow-list, for example `*:443`) |
 | Unauthorized source addresses | optional `ALLOWED_SOURCES`: sshd `Match Address` denies everyone else, plus a kernel drop in the `inet sshm_endpoint` table |
 
@@ -143,11 +143,37 @@ whose shadow password field starts with `!`, which includes key-only accounts cr
   automatic rollback itself fails, the exit code is `12` and the output names the server
   that needs a manual check. A failed endpoint purge aborts the removal (`11`) unless
   `--force` is given.
-* **Updates are never downloaded automatically.**
-  * `update` accepts a local directory that has a valid `SHA256SUMS`, or a tarball
-    together with the expected `--sha256`.
-  * Every script is syntax-checked before the swap.
-  * The previous version is kept for `update rollback`.
+* **Updates run only on request and are never installed without confirmation.**
+  * `update check` / `update` contact only `UPDATE_REPO`, which must be an
+    `https://github.com/OWNER/REPO` URL. The default branch is read from the repository
+    (`git ls-remote --symref`); if it cannot be determined, or the source is unreachable,
+    the update aborts and nothing changes.
+  * git runs with `http.sslVerify=true`, `fetch.fsckObjects=true`, no credential helper,
+    and without the user's or system's git configuration, so `url.*.insteadOf`, hooks or a
+    custom signing program cannot redirect or weaken it. The downloaded commit is checked
+    with `git fsck`, and the branch must still point to it afterwards.
+  * **Signatures.** Code downloaded from GitHub is trusted only as far as the TLS
+    connection to github.com and the repository's account security, unless a signing key
+    is trusted independently. Keys in the *installed* `trust/allowed_signers` or in
+    `/etc/ssh-manager/update-signers` (OpenSSH `allowed_signers` format) make a valid
+    commit signature (`git verify-commit`, SSH signatures) mandatory. A downloaded tree
+    cannot add its own key for the current update. `UPDATE_SIGNED=required` refuses
+    updates when no key is configured. The repository currently ships no key: until the
+    maintainer publishes one and administrators add it, updates are marked "not
+    independently signed" and need an explicit confirmation.
+  * Only regular files tracked in the commit are exported (no symlinks, no submodules);
+    `SHA256SUMS` is checked if present; every script is syntax-checked (`bash -n`); a
+    version older than the installed one is refused. Downloaded code is never run before
+    these checks; the first code run is the new `install.sh --upgrade`, after a
+    configuration backup and a code snapshot.
+  * After installation the new code must report the expected version, validate the
+    configuration and keep the forwarding rules in sync; otherwise the snapshot and the
+    configuration backup are restored automatically (exit `10`, or `12` if that fails).
+  * Offline: `update from DIR` (valid `SHA256SUMS` or confirmation) or
+    `update from TARBALL --sha256 HEX`.
+  * Foreign helpers are upgraded only by an authorized re-enrolment with the
+    administrator's own credentials; the restricted management key cannot replace the
+    helper.
 * **systemd hardening** on the controller units: `NoNewPrivileges`, `PrivateTmp`,
   `ProtectSystem=full` with explicit `ReadWritePaths`, and `ProtectHome=read-only`.
 

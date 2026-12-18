@@ -21,7 +21,7 @@ set -f                       # no globbing of received data (re-enabled locally 
 umask 077
 export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-VERSION="2.0.1"
+VERSION="2.1.0"
 ETC=/etc/sshm-endpoint
 VAR=/var/lib/sshm-endpoint
 CONF="$ETC/endpoint.conf"
@@ -93,7 +93,7 @@ is_tries()  { is_int "$1" 1 10; }
 is_sshlog() { [[ "$1" =~ ^(QUIET|FATAL|ERROR|INFO|VERBOSE)$ ]]; }
 
 declare -A C=(
-    [LISTEN]="*" [USE_PAM]=yes [PASSWORD_AUTH]=no [SESSION_MODE]=deny
+    [LISTEN]="*" [USE_PAM]=yes [PASSWORD_AUTH]=yes [SESSION_MODE]=deny
     [PERMIT_OPEN]=any [ALLOWED_SOURCES]="" [BLOCK_PRIVATE_EGRESS]=yes [MAX_STARTUPS]=10:30:60
     [CLIENT_ALIVE_INTERVAL]=30 [LOGIN_GRACE]=30 [MAX_AUTH_TRIES]=3 [SSH_LOG_LEVEL]=INFO
     [EXTRA_PORTS]="" [FIREWALL]=auto

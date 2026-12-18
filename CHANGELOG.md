@@ -1,5 +1,52 @@
 # Changelog
 
+## 2.1.0: simpler, automatic, self-updating
+
+Upgrade from 2.0.x once with `git pull` + `sudo bash install.sh --upgrade` (or 2.0.x's
+`ssh-manager update DIR`); from then on `sudo ssh-manager update` does it. Configuration,
+tunnels, foreign servers, keys and established tunnels are kept.
+
+### Automatic GitHub update manager
+* `ssh-manager update check`, `update`, `update rollback`, `update helpers [--enroll]`;
+  `update from DIR|TARBALL` for servers that cannot reach GitHub. Runs only on request.
+* Default branch detected from the repository (`git ls-remote --symref`); only
+  `https://github.com/OWNER/REPO` sources (`UPDATE_REPO`); TLS, `fsck`, consistency re-check.
+* Commit signatures verified when a trusted SSH signing key is configured
+  (`trust/allowed_signers`, `/etc/ssh-manager/update-signers`); `UPDATE_SIGNED=required`.
+* Regular files only, `SHA256SUMS`, `bash -n` on every script, no downgrade; backup,
+  snapshot, atomic install, post-install checks and automatic rollback (exit 10).
+* Shows the installed and upstream version and commit and a concise changelog, and asks
+  before installing. Checks foreign helper versions afterwards and guides the authorized
+  helper upgrade.
+
+### Simpler menu
+* Main menu: Manage Tunnels, Manage Foreign Servers, Start / Stop / Restart, Test &
+  Diagnostics, Update SSH Manager, Advanced Settings, Uninstall, Exit.
+* Header with version, service, tunnels (incoming → destination), connectivity and
+  automatic recovery, from local and cached state only: opening the menu makes no SSH
+  connection.
+* Tunnel *Edit* is one form for every setting, applied in one coordinated operation;
+  foreign server *Edit* changes address, admin port, user and tunnel port in one form.
+* Specialised operations (DNS, firewall, security, tunnel-service authentication,
+  recovery, resources, logs, backups, remote helper maintenance) are under Advanced Settings.
+* New CLI: `tunnel edit NAME [--port] [--listen] [--proto] [--endpoint|--dest] [--dest-port]
+  [--dns-interval] [--only-this]` and `endpoint edit NAME [--host] [--admin-port] [--user]
+  [--tunnel-port]`.
+
+### Installer and defaults
+* The installer asks only for the incoming port, foreign address, foreign tunnel port,
+  admin SSH port (default 22), admin user (default root) and the enrolment authentication.
+  The DNS interval question is gone (`--dns-interval` still works; default 300 s).
+* New foreign servers allow password **and** public-key logins by default
+  (`PASSWORD_AUTH=yes`) with the existing protections. Existing foreign servers keep the
+  setting they had: an implicit old default is written as `PASSWORD_AUTH=no` on upgrade.
+* `config show` prints the effective settings, defaults included.
+
+### Fixed
+* Stored versions are ordered by installation time, not by version string; a rollback
+  consumes the snapshot it restored, so repeated rollbacks step further back.
+* `update` commands load the configuration before reading `UPDATE_REPO`.
+
 ## 2.0.1: production-readiness release
 
 This release contains the production-readiness audit, compatibility with externally
